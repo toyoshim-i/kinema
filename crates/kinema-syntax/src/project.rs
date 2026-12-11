@@ -67,25 +67,23 @@ impl<'de> Deserialize<'de> for ProjectConfig {
         D: Deserializer<'de>,
     {
         let raw = RawProjectConfig::deserialize(deserializer)?;
+        let default = ProjectSection::default();
         let project = match raw.project {
             Some(mut sec) => {
                 if sec.name.is_none() {
-                    sec.name = raw.name;
+                    sec.name = raw.name.or(default.name);
                 }
                 if sec.board.is_none() {
-                    sec.board = raw.board;
+                    sec.board = raw.board.or(default.board);
                 }
                 sec
             }
-            None => {
-                let default = ProjectSection::default();
-                ProjectSection {
-                    name: raw.name.or(default.name),
-                    sources: raw.sources.unwrap_or(default.sources),
-                    libraries: raw.libraries.unwrap_or(default.libraries),
-                    board: raw.board.or(default.board),
-                }
-            }
+            None => ProjectSection {
+                name: raw.name.or(default.name),
+                sources: raw.sources.unwrap_or(default.sources),
+                libraries: raw.libraries.unwrap_or(default.libraries),
+                board: raw.board.or(default.board),
+            },
         };
         Ok(ProjectConfig {
             project,

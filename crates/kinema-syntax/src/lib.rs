@@ -187,4 +187,16 @@ search_paths = ["/extra/footprints", "local/footprints"]
         assert_eq!(kicad.fp_lib_table, Some(std::path::PathBuf::from("/custom/kicad/fp-lib-table")));
         assert_eq!(kicad.search_paths.len(), 2);
     }
+
+    #[test]
+    fn test_project_config_section_defaults_board() {
+        let toml_str = r#"
+[project]
+name = "demo"
+sources = ["src/*.v"]
+libraries = ["lib/*.v"]
+"#;
+        let config: ProjectConfig = toml::from_str(toml_str).expect("parse project config without board");
+        assert_eq!(config.project.board.as_deref(), Some("board.kicad_pcb"));
+    }
 }
