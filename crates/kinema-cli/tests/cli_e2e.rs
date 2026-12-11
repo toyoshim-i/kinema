@@ -145,33 +145,21 @@ fn test_cli_rules() {
 
 #[test]
 fn test_cli_graph() {
+    // 1. Default mode: power/ground nets are split into per-pin power symbols
     let output = kinema_cmd()
         .args(["graph", "examples/timer_core.v"])
         .output()
         .expect("failed to execute kinema graph");
     assert!(output.status.success(), "kinema graph must exit 0: {:?}", String::from_utf8_lossy(&output.stderr));
-    
+
     let stdout = String::from_utf8_lossy(&output.stdout);
     let parsed: serde_json::Value = serde_json::from_str(&stdout).expect("output must be valid JSON");
     assert_eq!(parsed["creator"], "kinema");
 
     let top = &parsed["modules"]["timer_core"];
-    let netnames = &top["netnames"];
-    assert!(netnames.get("VCC").is_some(), "VCC net must exist in netnames");
-    assert!(netnames.get("GND").is_some(), "GND net must exist in netnames");
-
-    let u1_vcc_bits = &top["cells"]["U1"]["connections"]["VCC"];
-    let c1_a_bits = &top["cells"]["C1"]["connections"]["A"];
-    assert_eq!(u1_vcc_bits, c1_a_bits, "U1.VCC and C1.A must share the same bit ID for VCC net");
-
-    let u1_gnd_bits = &top["cells"]["U1"]["connections"]["GND"];
-    let c1_b_bits = &top["cells"]["C1"]["connections"]["B"];
-    assert_eq!(u1_gnd_bits, c1_b_bits, "U1.GND and C1.B must share the same bit ID for GND net");
-
-    assert_ne!(u1_vcc_bits, u1_gnd_bits, "VCC and GND must have distinct bit IDs");
+    let cells = top["cells"].as_object().expect("cells must be object");
 
     // Verify all port_directions are strictly "input" or "output" for netlistsvg compatibility
-    let cells = top["cells"].as_object().expect("cells must be object");
     for (cell_name, cell) in cells {
         let port_dirs = cell["port_directions"]
             .as_object()
@@ -187,6 +175,39 @@ fn test_cli_graph() {
             );
         }
     }
+
+    // Power/ground symbols must be emitted for VCC and GND pins
+    assert!(
+        cells.values().any(|c| c["type"] == "VCC" && c["attributes"]["power_symbol"] == 1),
+        "VCC power symbol cells must be emitted by default"
+    );
+    assert!(
+        cells.values().any(|c| c["type"] == "GND" && c["attributes"]["power_symbol"] == 1),
+        "GND power symbol cells must be emitted by default"
+    );
+
+    // 2. --flat --no-power-symbols: continuous power/ground wires with shared bit IDs
+    let flat_out = kinema_cmd()
+        .args(["graph", "--flat", "--no-power-symbols", "examples/timer_core.v"])
+        .output()
+        .expect("failed to execute kinema graph --flat --no-power-symbols");
+    assert!(flat_out.status.success());
+    let flat_parsed: serde_json::Value =
+        serde_json::from_str(&String::from_utf8_lossy(&flat_out.stdout)).expect("valid JSON");
+    let flat_top = &flat_parsed["modules"]["timer_core"];
+    let netnames = &flat_top["netnames"];
+    assert!(netnames.get("VCC").is_some(), "VCC net must exist in netnames");
+    assert!(netnames.get("GND").is_some(), "GND net must exist in netnames");
+
+    let u1_vcc_bits = &flat_top["cells"]["U1"]["connections"]["VCC"];
+    let c1_a_bits = &flat_top["cells"]["C1"]["connections"]["A"];
+    assert_eq!(u1_vcc_bits, c1_a_bits, "U1.VCC and C1.A must share the same bit ID for VCC net");
+
+    let u1_gnd_bits = &flat_top["cells"]["U1"]["connections"]["GND"];
+    let c1_b_bits = &flat_top["cells"]["C1"]["connections"]["B"];
+    assert_eq!(u1_gnd_bits, c1_b_bits, "U1.GND and C1.B must share the same bit ID for GND net");
+
+    assert_ne!(u1_vcc_bits, u1_gnd_bits, "VCC and GND must have distinct bit IDs");
 }
 
 #[test]
@@ -440,10 +461,136 @@ endmodule
     let stdout = String::from_utf8_lossy(&output.stdout);
     let parsed: serde_json::Value = serde_json::from_str(&stdout).expect("valid JSON");
     let cells = &parsed["modules"]["top"]["cells"];
-    assert_eq!(cells["U1"]["port_directions"]["VCC"], "input");
-    assert_eq!(cells["U1"]["port_directions"]["OUT"], "output");
-    assert_eq!(cells["R1"]["port_directions"]["A"], "input");
-    assert_eq!(cells["R1"]["port_directions"]["B"], "input");
+    assert_eq!(cells["u1"]["port_directions"]["VCC"], "input");
+    assert_eq!(cells["u1"]["port_directions"]["OUT"], "output");
+    assert_eq!(cells["r1"]["port_directions"]["A"], "input");
+    assert_eq!(cells["r1"]["port_directions"]["B"], "input");
+}
+
+#[test]
+fn test_cli_graph_hierarchical_and_out_dir() {
+    let temp_dir = std::env::temp_dir().join(format!(
+        "kinema_e2e_graph_hier_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    std::fs::create_dir_all(temp_dir.join("src")).unwrap();
+    std::fs::create_dir_all(temp_dir.join("lib")).unwrap();
+
+    std::fs::write(
+        temp_dir.join("kinema.toml"),
+        r#"[project]
+name = "hier_test"
+sources = ["src/*.v"]
+libraries = ["lib/*.v"]
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        temp_dir.join("lib/parts.v"),
+        r#"(* prefix = "R" *)
+module res (
+    (* pad = "1", etype = "passive" *) inout A,
+    (* pad = "2", etype = "passive" *) inout B
+);
+endmodule
+(* prefix = "U" *)
+module reg_ic (
+    (* pad = "1", etype = "power_in" *) inout VIN,
+    (* pad = "2", etype = "power_out" *) inout VOUT,
+    (* pad = "3", etype = "power_in" *) inout GND
+);
+endmodule
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        temp_dir.join("src/top.v"),
+        r#"module power_stage (
+    (* etype = "power_in" *) inout VIN,
+    (* etype = "power_out" *) inout V3V3,
+    (* etype = "power_in" *) inout GND
+);
+    reg_ic u_reg (.VIN(VIN), .VOUT(V3V3), .GND(GND));
+endmodule
+
+module signal_stage (
+    (* etype = "power_in" *) inout V3V3,
+    (* etype = "power_in" *) inout GND,
+    (* etype = "output" *) inout SIG_OUT
+);
+    res r_pu (.A(V3V3), .B(SIG_OUT));
+    res r_pd (.A(SIG_OUT), .B(GND));
+endmodule
+
+module top ();
+    wire vin;
+    wire v3v3;
+    wire gnd;
+    wire sig;
+    power_stage pwr (.VIN(vin), .V3V3(v3v3), .GND(gnd));
+    signal_stage sig_blk (.V3V3(v3v3), .GND(gnd), .SIG_OUT(sig));
+endmodule
+"#,
+    )
+    .unwrap();
+
+    // 1. Default hierarchical top view keeps child modules as blocks (not flattened)
+    let top_out = Command::new(env!("CARGO_BIN_EXE_kinema"))
+        .current_dir(&temp_dir)
+        .args(["graph"])
+        .output()
+        .expect("run kinema graph");
+    assert!(
+        top_out.status.success(),
+        "kinema graph failed: {}",
+        String::from_utf8_lossy(&top_out.stderr)
+    );
+    let top_json: serde_json::Value =
+        serde_json::from_str(&String::from_utf8_lossy(&top_out.stdout)).expect("valid JSON");
+    let top_cells = top_json["modules"]["top"]["cells"].as_object().unwrap();
+    assert_eq!(top_cells["pwr"]["type"], "power_stage");
+    assert_eq!(top_cells["sig_blk"]["type"], "signal_stage");
+    assert!(!top_cells.contains_key("u_reg"), "top sheet must not flatten child module internals");
+
+    // 2. --module signal_stage emits signal_stage sheet with its ports and internal cells
+    let sub_out = Command::new(env!("CARGO_BIN_EXE_kinema"))
+        .current_dir(&temp_dir)
+        .args(["graph", "--module", "signal_stage"])
+        .output()
+        .expect("run kinema graph --module signal_stage");
+    assert!(
+        sub_out.status.success(),
+        "kinema graph --module failed: {}",
+        String::from_utf8_lossy(&sub_out.stderr)
+    );
+    let sub_json: serde_json::Value =
+        serde_json::from_str(&String::from_utf8_lossy(&sub_out.stdout)).expect("valid JSON");
+    let sub_mod = &sub_json["modules"]["signal_stage"];
+    assert!(sub_mod["ports"]["SIG_OUT"].is_object(), "subsheet must include module ports");
+    assert!(sub_mod["cells"]["r_pu"].is_object());
+    assert!(sub_mod["cells"]["r_pd"].is_object());
+
+    // 3. --out-dir writes one JSON sheet per non-leaf module
+    let out_dir = temp_dir.join("sheets");
+    let dir_out = Command::new(env!("CARGO_BIN_EXE_kinema"))
+        .current_dir(&temp_dir)
+        .args(["graph", "--out-dir", out_dir.to_str().unwrap()])
+        .output()
+        .expect("run kinema graph --out-dir");
+    assert!(
+        dir_out.status.success(),
+        "kinema graph --out-dir failed: {}",
+        String::from_utf8_lossy(&dir_out.stderr)
+    );
+    assert!(out_dir.join("top.json").exists());
+    assert!(out_dir.join("power_stage.json").exists());
+    assert!(out_dir.join("signal_stage.json").exists());
+    assert!(!out_dir.join("res.json").exists(), "leaf modules must not get sheets");
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
 }
 
 #[test]

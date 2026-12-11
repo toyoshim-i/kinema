@@ -81,6 +81,18 @@ pub enum Commands {
     Graph {
         #[arg(long, default_value_t = true)]
         json: bool,
+        /// Emit a single flattened netlist instead of preserving module hierarchy
+        #[arg(long)]
+        flat: bool,
+        /// Render only a specific module by name
+        #[arg(short, long)]
+        module: Option<String>,
+        /// Write one <module>.json file per non-leaf module into this directory
+        #[arg(short, long)]
+        out_dir: Option<PathBuf>,
+        /// Keep power and ground nets as continuous wires instead of per-pin symbols
+        #[arg(long)]
+        no_power_symbols: bool,
         #[arg(default_value = "")]
         files: Vec<String>,
     },
@@ -158,7 +170,22 @@ fn execute_command(command: Commands, default_mode: Option<agent_man::RenderMode
         Commands::Ir { json, files } => commands::ir::run_ir(&files, json),
         Commands::Netlist { output, files } => commands::netlist::run_netlist(&files, output),
         Commands::Rules { pro, dru, files } => commands::rules::run_rules(&files, pro, dru),
-        Commands::Graph { json, files } => commands::graph::run_graph(&files, json),
+        Commands::Graph {
+            json: _,
+            flat,
+            module,
+            out_dir,
+            no_power_symbols,
+            files,
+        } => commands::graph::run_graph(
+            &files,
+            commands::graph::GraphOptions {
+                flat,
+                module,
+                out_dir,
+                power_symbols: !no_power_symbols,
+            },
+        ),
         Commands::GenLeaf {
             name,
             prefix,
