@@ -10,7 +10,8 @@ pub fn resolve_project_sources(specified_files: &[String]) -> (Vec<PathBuf>, Opt
     let mut paths = Vec::new();
     let mut board_path = None;
 
-    let config = if Path::new("kinema.toml").exists() {
+    let has_config = Path::new("kinema.toml").exists();
+    let config = if has_config {
         ProjectConfig::load_or_default("kinema.toml")
     } else {
         ProjectConfig::default()
@@ -27,10 +28,29 @@ pub fn resolve_project_sources(specified_files: &[String]) -> (Vec<PathBuf>, Opt
                 }
             }
         }
+        let mut seen: std::collections::HashSet<PathBuf> = paths
+            .iter()
+            .map(|p| p.canonicalize().unwrap_or_else(|_| p.clone()))
+            .collect();
+        if has_config {
+            for pattern in &config.project.libraries {
+                if let Ok(entries) = glob::glob(pattern) {
+                    for entry in entries.flatten() {
+                        let key = entry.canonicalize().unwrap_or_else(|_| entry.clone());
+                        if seen.insert(key) {
+                            paths.push(entry);
+                        }
+                    }
+                }
+            }
+        }
         // Always include lib/std.v if it exists and not already included
         let std_lib = PathBuf::from("lib/std.v");
-        if std_lib.exists() && !paths.contains(&std_lib) {
-            paths.insert(0, std_lib);
+        if std_lib.exists() {
+            let key = std_lib.canonicalize().unwrap_or_else(|_| std_lib.clone());
+            if seen.insert(key) {
+                paths.insert(0, std_lib);
+            }
         }
     } else {
         // Collect from kinema.toml

@@ -60,7 +60,10 @@ fn generate_yosys_json(ir: &FlatNetlistIR) -> serde_json::Value {
             } else {
                 conn.insert(pad.port_name.clone(), serde_json::json!([]));
             }
-            port_dirs.insert(pad.port_name.clone(), serde_json::json!(&pad.etype));
+            port_dirs.insert(
+                pad.port_name.clone(),
+                serde_json::json!(etype_to_port_direction(&pad.etype)),
+            );
         }
 
         cells.insert(
@@ -85,4 +88,16 @@ fn generate_yosys_json(ir: &FlatNetlistIR) -> serde_json::Value {
         "creator": "kinema",
         "modules": modules
     })
+}
+
+fn etype_to_port_direction(etype: &str) -> &'static str {
+    match etype {
+        "output"
+        | "power_out"
+        | "tri_state"
+        | "open_collector"
+        | "open_emitter"
+        | "bidirectional" => "output",
+        _ => "input",
+    }
 }

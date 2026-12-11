@@ -169,6 +169,24 @@ fn test_cli_graph() {
     assert_eq!(u1_gnd_bits, c1_b_bits, "U1.GND and C1.B must share the same bit ID for GND net");
 
     assert_ne!(u1_vcc_bits, u1_gnd_bits, "VCC and GND must have distinct bit IDs");
+
+    // Verify all port_directions are strictly "input" or "output" for netlistsvg compatibility
+    let cells = top["cells"].as_object().expect("cells must be object");
+    for (cell_name, cell) in cells {
+        let port_dirs = cell["port_directions"]
+            .as_object()
+            .expect("port_directions must be object");
+        for (port_name, dir) in port_dirs {
+            let dir_str = dir.as_str().expect("direction must be string");
+            assert!(
+                dir_str == "input" || dir_str == "output",
+                "Cell {}.{} has invalid netlistsvg port_direction: {}",
+                cell_name,
+                port_name,
+                dir_str
+            );
+        }
+    }
 }
 
 #[test]
@@ -353,6 +371,79 @@ fn test_cli_explain_subcommand() {
     let parsed: serde_json::Value = serde_json::from_str(&stdout_json).expect("valid json");
     assert_eq!(parsed["id"], "identity-missing");
     assert_eq!(parsed["category"], "rule");
+}
+
+#[test]
+fn test_cli_graph_single_file_loads_project_libraries() {
+    let temp_dir = std::env::temp_dir().join(format!(
+        "kinema_e2e_graph_libs_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    std::fs::create_dir_all(temp_dir.join("src")).unwrap();
+    std::fs::create_dir_all(temp_dir.join("lib")).unwrap();
+
+    std::fs::write(
+        temp_dir.join("kinema.toml"),
+        r#"[project]
+name = "graph_test"
+sources = ["src/*.v"]
+libraries = ["lib/*.v"]
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        temp_dir.join("lib/custom.v"),
+        r#"(* prefix = "U" *)
+module custom_ic (
+    (* pad = "1", etype = "power_in" *) inout VCC,
+    (* pad = "2", etype = "output" *) inout OUT
+);
+endmodule
+(* prefix = "R" *)
+module custom_res (
+    (* pad = "1", etype = "passive" *) inout A,
+    (* pad = "2", etype = "passive" *) inout B
+);
+endmodule
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        temp_dir.join("src/top.v"),
+        r#"module top ();
+    wire vcc;
+    wire sig;
+    custom_ic u1 (.VCC(vcc), .OUT(sig));
+    custom_res r1 (.A(sig), .B(vcc));
+endmodule
+"#,
+    )
+    .unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_kinema"))
+        .current_dir(&temp_dir)
+        .args(["graph", "src/top.v"])
+        .output()
+        .expect("failed to execute kinema graph src/top.v");
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+
+    assert!(
+        output.status.success(),
+        "kinema graph src/top.v must load libraries from kinema.toml: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let parsed: serde_json::Value = serde_json::from_str(&stdout).expect("valid JSON");
+    let cells = &parsed["modules"]["top"]["cells"];
+    assert_eq!(cells["U1"]["port_directions"]["VCC"], "input");
+    assert_eq!(cells["U1"]["port_directions"]["OUT"], "output");
+    assert_eq!(cells["R1"]["port_directions"]["A"], "input");
+    assert_eq!(cells["R1"]["port_directions"]["B"], "input");
 }
 
 #[test]
