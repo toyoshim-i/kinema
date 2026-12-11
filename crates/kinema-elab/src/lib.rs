@@ -515,6 +515,32 @@ endmodule
         assert_eq!(comp.properties.get("Vendor").map(|s| s.as_str()), Some("Custom"));
         assert_eq!(comp.properties.get("tolerance").map(|s| s.as_str()), Some("1%"));
     }
+
+    #[test]
+    fn test_std_diode_and_led_pad1_is_cathode() {
+        let std_path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../lib/std.v");
+        let std_content = std::fs::read_to_string(std_path).expect("read lib/std.v");
+        let std_ast = parse("std.v", &std_content).expect("parse std.v");
+
+        let top_code = r#"
+            module Top ();
+                wire vcc;
+                wire gnd;
+                D #(.value("1N5819")) D1 (.A(vcc), .K(gnd));
+                LED #(.value("RED")) D2 (.A(vcc), .K(gnd));
+            endmodule
+        "#;
+        let top_ast = parse("top.v", top_code).expect("parse top.v");
+        let ir = elaborate_sources(&[std_ast, top_ast]).expect("elaborate");
+
+        for refdes in ["D1", "D2"] {
+            let comp = ir.components.iter().find(|c| c.refdes == refdes).expect(refdes);
+            let pad_k = comp.pads.iter().find(|p| p.port_name == "K").expect("K pad");
+            let pad_a = comp.pads.iter().find(|p| p.port_name == "A").expect("A pad");
+            assert_eq!(pad_k.pad_number, "1", "{} K must be pad 1 (KiCad convention)", refdes);
+            assert_eq!(pad_a.pad_number, "2", "{} A must be pad 2 (KiCad convention)", refdes);
+        }
+    }
 }
 
 

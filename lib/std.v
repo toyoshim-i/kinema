@@ -22,8 +22,15 @@ endmodule
 
 (* prefix = "D" *)
 module D #(parameter value = "") (
-    (* pad = "1", etype = "passive" *) inout A,
-    (* pad = "2", etype = "passive" *) inout K
+    (* pad = "1", etype = "passive" *) inout K,
+    (* pad = "2", etype = "passive" *) inout A
+);
+endmodule
+
+(* prefix = "D" *)
+module LED #(parameter value = "") (
+    (* pad = "1", etype = "passive" *) inout K,
+    (* pad = "2", etype = "passive" *) inout A
 );
 endmodule
 

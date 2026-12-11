@@ -42,8 +42,8 @@ Kinema uses a strict structural subset of Verilog tailored specifically for prin
 ```verilog
 (* footprint = "LED_SMD:LED_0603_1608Metric", prefix = "D", property = "LCSC PN=C546649" *)
 module LED_RED (
-    (* pad = "1", etype = "passive" *) inout A,
-    (* pad = "2", etype = "passive" *) inout K
+    (* pad = "1", etype = "passive" *) inout K,
+    (* pad = "2", etype = "passive" *) inout A
 );
 endmodule
 ```
