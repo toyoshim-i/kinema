@@ -803,6 +803,99 @@ libraries = ["empty_libs/*.v"]
 }
 
 #[test]
+fn test_cli_rules_defaults_next_to_board_and_applies_rules_section() {
+    let temp_dir = std::env::temp_dir().join(format!(
+        "kinema_e2e_rules_board_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    std::fs::create_dir_all(temp_dir.join("src")).unwrap();
+
+    // [project] omits board -> must default to board.kicad_pcb (#11)
+    std::fs::write(
+        temp_dir.join("kinema.toml"),
+        r#"[project]
+name = "rules_test"
+sources = ["src/*.v"]
+libraries = []
+
+[rules]
+preset = "jlcpcb-2layer"
+default = { track_width = "0.18mm" }
+"#,
+    )
+    .unwrap();
+
+    // Pre-existing board.kicad_pro edited in KiCad must be merged, not wiped (#12)
+    std::fs::write(
+        temp_dir.join("board.kicad_pro"),
+        r#"{
+  "board": {
+    "design_settings": {
+      "rules": {
+        "max_error": 0.005
+      }
+    }
+  },
+  "pcbnew": { "keep_me": 42 }
+}
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        temp_dir.join("src/top.v"),
+        r#"(* prefix = "R" *)
+module res (
+    (* pad = "1", etype = "passive" *) inout A,
+    (* pad = "2", etype = "passive" *) inout B
+);
+endmodule
+module my_top ();
+    (* width = "0.5mm", netclass = "Power" *) wire vcc;
+    wire gnd;
+    res r1 (.A(vcc), .B(gnd));
+endmodule
+"#,
+    )
+    .unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_kinema"))
+        .current_dir(&temp_dir)
+        .args(["rules"])
+        .output()
+        .expect("run kinema rules");
+    assert!(
+        out.status.success(),
+        "kinema rules failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Must write next to board (board.kicad_pro / board.kicad_dru), NOT into src/
+    assert!(temp_dir.join("board.kicad_pro").exists());
+    assert!(temp_dir.join("board.kicad_dru").exists());
+    assert!(!temp_dir.join("src/my_top.kicad_pro").exists());
+    assert!(!temp_dir.join("src/my_top.kicad_dru").exists());
+
+    let pro_text = std::fs::read_to_string(temp_dir.join("board.kicad_pro")).unwrap();
+    let _ = std::fs::remove_dir_all(&temp_dir);
+
+    let parsed: serde_json::Value = serde_json::from_str(&pro_text).expect("valid JSON");
+    assert_eq!(parsed["pcbnew"]["keep_me"], 42);
+    assert_eq!(parsed["board"]["design_settings"]["rules"]["max_error"], 0.005);
+    assert_eq!(parsed["board"]["design_settings"]["rules"]["min_clearance"], 0.127);
+    assert_eq!(parsed["board"]["design_settings"]["rules"]["min_copper_edge_clearance"], 0.3);
+
+    let classes = parsed["net_settings"]["classes"].as_array().unwrap();
+    let def = classes.iter().find(|c| c["name"] == "Default").unwrap();
+    assert_eq!(def["clearance"], 0.127);
+    assert_eq!(def["track_width"], 0.18);
+    assert_eq!(def["via_diameter"], 0.6);
+    assert_eq!(def["via_drill"], 0.3);
+    assert!(classes.iter().any(|c| c["name"] == "Power" && c["track_width"] == 0.5));
+}
+
+#[test]
 fn test_cli_check_relative_fp_lib_table_kiprjmod() {
     let temp_dir = std::env::temp_dir().join(format!(
         "kinema_e2e_kiprjmod_{}",

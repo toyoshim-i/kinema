@@ -9,7 +9,9 @@ pub use footprint::{
 };
 pub use netlist::generate_kicad_netlist;
 pub use pcb_parser::{parse_kicad_pcb, PcbBoard, PcbFootprint, PcbPad, PcbParser};
-pub use rules_gen::{generate_kicad_dru, generate_kicad_pro, merge_kicad_pro};
+pub use rules_gen::{
+    generate_kicad_dru, generate_kicad_pro, merge_kicad_pro, merge_kicad_pro_with_rules,
+};
 
 #[cfg(test)]
 mod tests {
@@ -481,5 +483,83 @@ mod tests {
         assert_eq!(info.name, "QFN-4-1EP");
         assert_eq!(info.pad_count, 5);
         assert_eq!(info.pads, vec!["1", "2", "3", "4", "5"]);
+    }
+
+    #[test]
+    fn test_merge_kicad_pro_with_rules_preset_and_overrides() {
+        let ir = FlatNetlistIR {
+            top_module: "demo".into(),
+            components: vec![],
+            nets: vec![],
+            nearby_groups: vec![],
+            join_nodes: vec![],
+        };
+
+        let existing_pro = r#"{
+  "board": {
+    "design_settings": {
+      "rules": {
+        "max_error": 0.005
+      }
+    }
+  },
+  "net_settings": {
+    "classes": [
+      {
+        "name": "Default",
+        "clearance": 0.2,
+        "track_width": 0.25,
+        "bus_width": 12
+      }
+    ]
+  },
+  "pcbnew": { "custom_key": true }
+}"#;
+
+        let rules = kinema_syntax::project::RulesSection {
+            preset: Some("jlcpcb-2layer".into()),
+            default: Some(kinema_syntax::project::DefaultNetclassConfig {
+                clearance: None,
+                track_width: Some("0.18mm".into()),
+                via_diameter: None,
+                via_drill: None,
+            }),
+            min_clearance: None,
+            min_track_width: None,
+            min_via_diameter: None,
+            min_via_drill: None,
+            min_hole_to_hole: None,
+            min_copper_edge_clearance: Some("0.35mm".into()),
+        };
+
+        let merged = merge_kicad_pro_with_rules(&ir, Some(existing_pro), Some(&rules))
+            .expect("merge with rules");
+        let parsed: serde_json::Value = serde_json::from_str(&merged).expect("valid json");
+
+        // Preserves existing KiCad settings
+        assert_eq!(parsed["pcbnew"]["custom_key"], true);
+        assert_eq!(parsed["board"]["design_settings"]["rules"]["max_error"], 0.005);
+
+        // Applies preset + overrides to board.design_settings.rules
+        let br = &parsed["board"]["design_settings"]["rules"];
+        assert_eq!(br["min_clearance"], 0.127);
+        assert_eq!(br["min_track_width"], 0.127);
+        assert_eq!(br["min_via_diameter"], 0.45);
+        assert_eq!(br["min_through_hole_diameter"], 0.2);
+        assert_eq!(br["min_hole_to_hole"], 0.25);
+        assert_eq!(br["min_copper_edge_clearance"], 0.35);
+
+        // Applies preset + override to Default netclass while preserving bus_width
+        let def = parsed["net_settings"]["classes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "Default")
+            .unwrap();
+        assert_eq!(def["clearance"], 0.127);
+        assert_eq!(def["track_width"], 0.18);
+        assert_eq!(def["via_diameter"], 0.6);
+        assert_eq!(def["via_drill"], 0.3);
+        assert_eq!(def["bus_width"], 12);
     }
 }

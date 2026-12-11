@@ -40,11 +40,34 @@ pub struct KicadSection {
     pub search_paths: Vec<PathBuf>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct DefaultNetclassConfig {
+    pub clearance: Option<String>,
+    pub track_width: Option<String>,
+    pub via_diameter: Option<String>,
+    pub via_drill: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct RulesSection {
+    pub preset: Option<String>,
+    #[serde(default)]
+    pub default: Option<DefaultNetclassConfig>,
+    pub min_clearance: Option<String>,
+    pub min_track_width: Option<String>,
+    pub min_via_diameter: Option<String>,
+    pub min_via_drill: Option<String>,
+    pub min_hole_to_hole: Option<String>,
+    pub min_copper_edge_clearance: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
 pub struct ProjectConfig {
     pub project: ProjectSection,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kicad: Option<KicadSection>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rules: Option<RulesSection>,
 }
 
 #[derive(Deserialize)]
@@ -53,6 +76,8 @@ struct RawProjectConfig {
     project: Option<ProjectSection>,
     #[serde(default)]
     kicad: Option<KicadSection>,
+    #[serde(default)]
+    rules: Option<RulesSection>,
     name: Option<String>,
     #[serde(default)]
     sources: Option<Vec<String>>,
@@ -88,6 +113,7 @@ impl<'de> Deserialize<'de> for ProjectConfig {
         Ok(ProjectConfig {
             project,
             kicad: raw.kicad,
+            rules: raw.rules,
         })
     }
 }

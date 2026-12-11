@@ -199,4 +199,33 @@ libraries = ["lib/*.v"]
         let config: ProjectConfig = toml::from_str(toml_str).expect("parse project config without board");
         assert_eq!(config.project.board.as_deref(), Some("board.kicad_pcb"));
     }
+
+    #[test]
+    fn test_project_config_with_rules_section() {
+        let toml_str = r#"
+[project]
+name = "rules_demo"
+sources = ["src/*.v"]
+
+[rules]
+preset = "jlcpcb-2layer"
+default = { clearance = "0.127mm", track_width = "0.15mm", via_diameter = "0.6mm", via_drill = "0.3mm" }
+min_clearance = "0.127mm"
+min_track_width = "0.127mm"
+min_via_diameter = "0.45mm"
+min_via_drill = "0.2mm"
+min_hole_to_hole = "0.25mm"
+min_copper_edge_clearance = "0.3mm"
+"#;
+        let config: ProjectConfig = toml::from_str(toml_str).expect("parse rules section");
+        let rules = config.rules.expect("rules section present");
+        assert_eq!(rules.preset.as_deref(), Some("jlcpcb-2layer"));
+        let def = rules.default.expect("default netclass present");
+        assert_eq!(def.clearance.as_deref(), Some("0.127mm"));
+        assert_eq!(def.track_width.as_deref(), Some("0.15mm"));
+        assert_eq!(def.via_diameter.as_deref(), Some("0.6mm"));
+        assert_eq!(def.via_drill.as_deref(), Some("0.3mm"));
+        assert_eq!(rules.min_hole_to_hole.as_deref(), Some("0.25mm"));
+        assert_eq!(rules.min_copper_edge_clearance.as_deref(), Some("0.3mm"));
+    }
 }

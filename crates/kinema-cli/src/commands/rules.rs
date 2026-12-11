@@ -1,7 +1,11 @@
-use super::common::{format_report, load_source_files, resolve_project_sources};
+use super::common::{
+    format_report, load_source_files, resolve_project_sources_with_diagnostics,
+};
 use super::CommandResult;
 use kinema_elab::elaborate_sources;
-use kinema_kicad::{generate_kicad_dru, merge_kicad_pro};
+use kinema_kicad::{generate_kicad_dru, merge_kicad_pro_with_rules};
+use kinema_lint::diagnostic::LintReport;
+use kinema_syntax::project::ProjectConfig;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -10,7 +14,16 @@ pub fn run_rules(
     pro: Option<PathBuf>,
     dru: Option<PathBuf>,
 ) -> CommandResult {
-    let (paths, _) = resolve_project_sources(files);
+    let (paths, board_path, config_diags) = resolve_project_sources_with_diagnostics(files, false);
+    if config_diags.iter().any(|d| d.severity == "error") {
+        let report = LintReport::from_diagnostics(config_diags);
+        let output = format_report(&report, agent_man::RenderMode::Json);
+        let data = serde_json::to_value(&report).ok();
+        let mut res = CommandResult::error(output);
+        res.data = data;
+        return res;
+    }
+
     let source_files = match load_source_files(&paths) {
         Ok(f) => f,
         Err(report) => {
@@ -22,33 +35,20 @@ pub fn run_rules(
         }
     };
 
+    let config = if Path::new("kinema.toml").exists() {
+        ProjectConfig::load_or_default("kinema.toml")
+    } else {
+        ProjectConfig::default()
+    };
+
     match elaborate_sources(&source_files) {
         Ok(ir) => {
-            let project_dir = paths
-                .first()
-                .and_then(|p| p.parent())
-                .unwrap_or(Path::new("."));
-
             let pro_target = if let Some(p) = pro {
                 p
+            } else if let Some(bp) = board_path {
+                bp.with_extension("kicad_pro")
             } else {
-                let mut found_pro = None;
-                if let Ok(entries) = fs::read_dir(project_dir) {
-                    for entry in entries.flatten() {
-                        let path = entry.path();
-                        if path
-                            .extension()
-                            .and_then(|ext| ext.to_str())
-                            == Some("kicad_pro")
-                        {
-                            found_pro = Some(path);
-                            break;
-                        }
-                    }
-                }
-                found_pro.unwrap_or_else(|| {
-                    project_dir.join(format!("{}.kicad_pro", ir.top_module))
-                })
+                PathBuf::from("board.kicad_pro")
             };
 
             let dru_target = if let Some(d) = dru {
@@ -57,8 +57,22 @@ pub fn run_rules(
                 pro_target.with_extension("kicad_dru")
             };
 
+            if let Some(parent) = pro_target.parent().filter(|p| !p.as_os_str().is_empty()) {
+                if let Err(e) = fs::create_dir_all(parent) {
+                    return CommandResult::error(format!(
+                        "Failed to create directory {}: {}\n",
+                        parent.display(),
+                        e
+                    ));
+                }
+            }
+
             let existing_pro_content = fs::read_to_string(&pro_target).ok();
-            let pro_content = match merge_kicad_pro(&ir, existing_pro_content.as_deref()) {
+            let pro_content = match merge_kicad_pro_with_rules(
+                &ir,
+                existing_pro_content.as_deref(),
+                config.rules.as_ref(),
+            ) {
                 Ok(c) => c,
                 Err(e) => {
                     return CommandResult::error(format!(
