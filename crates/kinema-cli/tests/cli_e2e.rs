@@ -896,6 +896,95 @@ endmodule
 }
 
 #[test]
+fn test_cli_rules_netclass_dimensions_without_dru_min_width() {
+    let temp_dir = std::env::temp_dir().join(format!(
+        "kinema_e2e_netclass_dims_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    std::fs::create_dir_all(temp_dir.join("src")).unwrap();
+
+    std::fs::write(
+        temp_dir.join("kinema.toml"),
+        r#"[project]
+name = "nc_dims_test"
+sources = ["src/*.v"]
+libraries = []
+
+[rules]
+preset = "jlcpcb-2layer"
+
+[netclass.Power5V]
+track_width = "1.0mm"
+clearance = "0.2mm"
+via_diameter = "0.8mm"
+via_drill = "0.4mm"
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        temp_dir.join("src/top.v"),
+        r#"(* prefix = "R" *)
+module res (
+    (* pad = "1", etype = "passive" *) inout A,
+    (* pad = "2", etype = "passive" *) inout B
+);
+endmodule
+module top ();
+    (* netclass = "Power5V" *) wire v5;
+    (* netclass = "Power3V3" *) wire v3v3;
+    (* width = "0.4mm" *) wire hard_min_net;
+    res r1 (.A(v5), .B(v3v3));
+    res r2 (.A(v3v3), .B(hard_min_net));
+endmodule
+"#,
+    )
+    .unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_kinema"))
+        .current_dir(&temp_dir)
+        .args(["rules"])
+        .output()
+        .expect("run kinema rules");
+    assert!(
+        out.status.success(),
+        "kinema rules failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let pro_text = std::fs::read_to_string(temp_dir.join("board.kicad_pro")).unwrap();
+    let dru_text = std::fs::read_to_string(temp_dir.join("board.kicad_dru")).unwrap();
+    let _ = std::fs::remove_dir_all(&temp_dir);
+
+    let parsed: serde_json::Value = serde_json::from_str(&pro_text).expect("valid JSON");
+    let classes = parsed["net_settings"]["classes"].as_array().unwrap();
+
+    // [netclass.Power5V] applies all dimensions without requiring wire width
+    let p5 = classes.iter().find(|c| c["name"] == "Power5V").expect("Power5V class");
+    assert_eq!(p5["track_width"], 1.0);
+    assert_eq!(p5["clearance"], 0.2);
+    assert_eq!(p5["via_diameter"], 0.8);
+    assert_eq!(p5["via_drill"], 0.4);
+
+    // Wire-only netclass Power3V3 inherits [rules].default.clearance (0.127), not hardcoded 0.25
+    let p3 = classes.iter().find(|c| c["name"] == "Power3V3").expect("Power3V3 class");
+    assert_eq!(p3["clearance"], 0.127);
+
+    // .kicad_dru must NOT emit min-width for v5, but MUST emit it for hard_min_net
+    assert!(
+        !dru_text.contains("Matchnet('v5')"),
+        "netclass-only wire must not emit a hard min-width DRC rule: {}",
+        dru_text
+    );
+    assert!(
+        dru_text.contains("Matchnet('hard_min_net')") && dru_text.contains("(min 0.4mm)"),
+        "wire with width attribute must still emit a hard min-width DRC rule: {}",
+        dru_text
+    );
+}
+
+#[test]
 fn test_cli_check_relative_fp_lib_table_kiprjmod() {
     let temp_dir = std::env::temp_dir().join(format!(
         "kinema_e2e_kiprjmod_{}",

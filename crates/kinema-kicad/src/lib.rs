@@ -10,7 +10,8 @@ pub use footprint::{
 pub use netlist::generate_kicad_netlist;
 pub use pcb_parser::{parse_kicad_pcb, PcbBoard, PcbFootprint, PcbPad, PcbParser};
 pub use rules_gen::{
-    generate_kicad_dru, generate_kicad_pro, merge_kicad_pro, merge_kicad_pro_with_rules,
+    generate_kicad_dru, generate_kicad_pro, merge_kicad_pro, merge_kicad_pro_with_config,
+    merge_kicad_pro_with_rules,
 };
 
 #[cfg(test)]
@@ -519,10 +520,8 @@ mod tests {
         let rules = kinema_syntax::project::RulesSection {
             preset: Some("jlcpcb-2layer".into()),
             default: Some(kinema_syntax::project::DefaultNetclassConfig {
-                clearance: None,
                 track_width: Some("0.18mm".into()),
-                via_diameter: None,
-                via_drill: None,
+                ..Default::default()
             }),
             min_clearance: None,
             min_track_width: None,

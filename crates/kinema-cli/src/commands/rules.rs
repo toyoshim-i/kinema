@@ -3,7 +3,7 @@ use super::common::{
 };
 use super::CommandResult;
 use kinema_elab::elaborate_sources;
-use kinema_kicad::{generate_kicad_dru, merge_kicad_pro_with_rules};
+use kinema_kicad::{generate_kicad_dru, merge_kicad_pro_with_config};
 use kinema_lint::diagnostic::LintReport;
 use kinema_syntax::project::ProjectConfig;
 use std::fs;
@@ -68,10 +68,11 @@ pub fn run_rules(
             }
 
             let existing_pro_content = fs::read_to_string(&pro_target).ok();
-            let pro_content = match merge_kicad_pro_with_rules(
+            let pro_content = match merge_kicad_pro_with_config(
                 &ir,
                 existing_pro_content.as_deref(),
                 config.rules.as_ref(),
+                &config.netclass,
             ) {
                 Ok(c) => c,
                 Err(e) => {

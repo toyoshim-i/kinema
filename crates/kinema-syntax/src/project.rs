@@ -1,4 +1,5 @@
 use serde::{Deserialize, Deserializer, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
@@ -41,18 +42,22 @@ pub struct KicadSection {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct DefaultNetclassConfig {
+pub struct NetclassConfig {
     pub clearance: Option<String>,
     pub track_width: Option<String>,
     pub via_diameter: Option<String>,
     pub via_drill: Option<String>,
+    pub diff_pair_width: Option<String>,
+    pub diff_pair_gap: Option<String>,
 }
+
+pub type DefaultNetclassConfig = NetclassConfig;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct RulesSection {
     pub preset: Option<String>,
     #[serde(default)]
-    pub default: Option<DefaultNetclassConfig>,
+    pub default: Option<NetclassConfig>,
     pub min_clearance: Option<String>,
     pub min_track_width: Option<String>,
     pub min_via_diameter: Option<String>,
@@ -68,6 +73,8 @@ pub struct ProjectConfig {
     pub kicad: Option<KicadSection>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rules: Option<RulesSection>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub netclass: BTreeMap<String, NetclassConfig>,
 }
 
 #[derive(Deserialize)]
@@ -78,6 +85,8 @@ struct RawProjectConfig {
     kicad: Option<KicadSection>,
     #[serde(default)]
     rules: Option<RulesSection>,
+    #[serde(default)]
+    netclass: BTreeMap<String, NetclassConfig>,
     name: Option<String>,
     #[serde(default)]
     sources: Option<Vec<String>>,
@@ -114,6 +123,7 @@ impl<'de> Deserialize<'de> for ProjectConfig {
             project,
             kicad: raw.kicad,
             rules: raw.rules,
+            netclass: raw.netclass,
         })
     }
 }

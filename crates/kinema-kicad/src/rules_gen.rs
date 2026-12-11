@@ -1,6 +1,7 @@
 use kinema_elab::ir::FlatNetlistIR;
-use kinema_syntax::project::RulesSection;
+use kinema_syntax::project::{NetclassConfig, RulesSection};
 use serde_json::json;
+use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Default)]
 struct ResolvedBoardRules {
@@ -161,6 +162,16 @@ pub fn merge_kicad_pro_with_rules(
     existing_json: Option<&str>,
     rules_section: Option<&RulesSection>,
 ) -> Result<String, String> {
+    let empty = BTreeMap::new();
+    merge_kicad_pro_with_config(ir, existing_json, rules_section, &empty)
+}
+
+pub fn merge_kicad_pro_with_config(
+    ir: &FlatNetlistIR,
+    existing_json: Option<&str>,
+    rules_section: Option<&RulesSection>,
+    netclasses: &BTreeMap<String, NetclassConfig>,
+) -> Result<String, String> {
     let resolved_rules = match rules_section {
         Some(sec) => Some(resolve_board_rules(sec)?),
         None => None,
@@ -297,25 +308,73 @@ pub fn merge_kicad_pro_with_rules(
         }
     }
 
+    let fallback_clearance = resolved_rules
+        .as_ref()
+        .and_then(|r| r.default_clearance)
+        .unwrap_or(0.25);
+
+    // Apply explicit [netclass.<Name>] definitions from kinema.toml
+    for (nc_name, nc_cfg) in netclasses {
+        let idx = if let Some(&i) = class_map.get(nc_name) {
+            i
+        } else {
+            let i = classes_vec.len();
+            class_map.insert(nc_name.clone(), i);
+            classes_vec.push(json!({
+                "name": nc_name,
+                "clearance": fallback_clearance,
+                "track_width": 0.25
+            }));
+            i
+        };
+        if let Some(obj) = classes_vec[idx].as_object_mut() {
+            obj.insert("name".into(), json!(nc_name));
+            if let Some(v) = &nc_cfg.clearance {
+                obj.insert("clearance".into(), json!(parse_length_mm(v)?));
+            }
+            if let Some(v) = &nc_cfg.track_width {
+                obj.insert("track_width".into(), json!(parse_length_mm(v)?));
+            }
+            if let Some(v) = &nc_cfg.via_diameter {
+                obj.insert("via_diameter".into(), json!(parse_length_mm(v)?));
+            }
+            if let Some(v) = &nc_cfg.via_drill {
+                obj.insert("via_drill".into(), json!(parse_length_mm(v)?));
+            }
+            if let Some(v) = &nc_cfg.diff_pair_width {
+                obj.insert("diff_pair_width".into(), json!(parse_length_mm(v)?));
+            }
+            if let Some(v) = &nc_cfg.diff_pair_gap {
+                obj.insert("diff_pair_gap".into(), json!(parse_length_mm(v)?));
+            }
+        }
+    }
+
     for net in &ir.nets {
         if let Some(nc) = &net.netclass {
-            let track_w = net
-                .width
-                .as_ref()
-                .and_then(|w| parse_length_mm(w).ok())
-                .unwrap_or(0.5);
+            let cfg_has_track_width = netclasses
+                .get(nc)
+                .is_some_and(|c| c.track_width.is_some());
+            let wire_width = net.width.as_ref().and_then(|w| parse_length_mm(w).ok());
 
             if let Some(&idx) = class_map.get(nc) {
                 if let Some(obj) = classes_vec[idx].as_object_mut() {
                     obj.insert("name".into(), json!(nc));
-                    obj.entry("clearance").or_insert_with(|| json!(0.25));
-                    obj.insert("track_width".into(), json!(track_w));
+                    obj.entry("clearance")
+                        .or_insert_with(|| json!(fallback_clearance));
+                    if !cfg_has_track_width {
+                        if let Some(w) = wire_width {
+                            obj.insert("track_width".into(), json!(w));
+                        } else {
+                            obj.entry("track_width").or_insert_with(|| json!(0.5));
+                        }
+                    }
                 }
             } else {
                 let new_class = json!({
                     "name": nc,
-                    "clearance": 0.25,
-                    "track_width": track_w
+                    "clearance": fallback_clearance,
+                    "track_width": wire_width.unwrap_or(0.5)
                 });
                 class_map.insert(nc.clone(), classes_vec.len());
                 classes_vec.push(new_class);

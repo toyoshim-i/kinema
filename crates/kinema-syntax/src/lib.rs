@@ -228,4 +228,25 @@ min_copper_edge_clearance = "0.3mm"
         assert_eq!(rules.min_hole_to_hole.as_deref(), Some("0.25mm"));
         assert_eq!(rules.min_copper_edge_clearance.as_deref(), Some("0.3mm"));
     }
+
+    #[test]
+    fn test_project_config_with_netclass_section() {
+        let toml_str = r#"
+[project]
+name = "nc_demo"
+sources = ["src/*.v"]
+
+[netclass.Power5V]
+track_width = "1.0mm"
+clearance = "0.2mm"
+via_diameter = "0.8mm"
+via_drill = "0.4mm"
+"#;
+        let config: ProjectConfig = toml::from_str(toml_str).expect("parse netclass section");
+        let p5 = config.netclass.get("Power5V").expect("Power5V netclass present");
+        assert_eq!(p5.track_width.as_deref(), Some("1.0mm"));
+        assert_eq!(p5.clearance.as_deref(), Some("0.2mm"));
+        assert_eq!(p5.via_diameter.as_deref(), Some("0.8mm"));
+        assert_eq!(p5.via_drill.as_deref(), Some("0.4mm"));
+    }
 }
