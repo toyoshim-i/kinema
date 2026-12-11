@@ -7,10 +7,24 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub fn resolve_project_sources(specified_files: &[String]) -> (Vec<PathBuf>, Option<PathBuf>) {
+    let (paths, board_path, _) = resolve_project_sources_with_diagnostics(specified_files, false);
+    (paths, board_path)
+}
+
+pub fn resolve_project_sources_with_diagnostics(
+    specified_files: &[String],
+    include_project_sources_with_files: bool,
+) -> (Vec<PathBuf>, Option<PathBuf>, Vec<Diagnostic>) {
     let mut paths = Vec::new();
     let mut board_path = None;
+    let mut diags = Vec::new();
 
     let has_config = Path::new("kinema.toml").exists();
+    let config_text = if has_config {
+        fs::read_to_string("kinema.toml").ok()
+    } else {
+        None
+    };
     let config = if has_config {
         ProjectConfig::load_or_default("kinema.toml")
     } else {
@@ -33,6 +47,64 @@ pub fn resolve_project_sources(specified_files: &[String]) -> (Vec<PathBuf>, Opt
             .map(|p| p.canonicalize().unwrap_or_else(|_| p.clone()))
             .collect();
         if has_config {
+            if include_project_sources_with_files {
+                collect_config_patterns(
+                    &config.project.sources,
+                    "source",
+                    config_text.as_deref(),
+                    &mut paths,
+                    &mut seen,
+                    &mut diags,
+                );
+            }
+            collect_config_patterns(
+                &config.project.libraries,
+                "library",
+                config_text.as_deref(),
+                &mut paths,
+                &mut seen,
+                &mut diags,
+            );
+        }
+        // Always include lib/std.v if it exists and not already included
+        let std_lib = PathBuf::from("lib/std.v");
+        if std_lib.exists() {
+            let key = std_lib.canonicalize().unwrap_or_else(|_| std_lib.clone());
+            if seen.insert(key) {
+                paths.insert(0, std_lib);
+            }
+        }
+    } else {
+        let mut seen = std::collections::HashSet::new();
+        // Collect from kinema.toml
+        if has_config {
+            collect_config_patterns(
+                &config.project.sources,
+                "source",
+                config_text.as_deref(),
+                &mut paths,
+                &mut seen,
+                &mut diags,
+            );
+            collect_config_patterns(
+                &config.project.libraries,
+                "library",
+                config_text.as_deref(),
+                &mut paths,
+                &mut seen,
+                &mut diags,
+            );
+        } else {
+            for pattern in &config.project.sources {
+                if let Ok(entries) = glob::glob(pattern) {
+                    for entry in entries.flatten() {
+                        let key = entry.canonicalize().unwrap_or_else(|_| entry.clone());
+                        if seen.insert(key) {
+                            paths.push(entry);
+                        }
+                    }
+                }
+            }
             for pattern in &config.project.libraries {
                 if let Ok(entries) = glob::glob(pattern) {
                     for entry in entries.flatten() {
@@ -44,36 +116,146 @@ pub fn resolve_project_sources(specified_files: &[String]) -> (Vec<PathBuf>, Opt
                 }
             }
         }
-        // Always include lib/std.v if it exists and not already included
-        let std_lib = PathBuf::from("lib/std.v");
-        if std_lib.exists() {
-            let key = std_lib.canonicalize().unwrap_or_else(|_| std_lib.clone());
-            if seen.insert(key) {
-                paths.insert(0, std_lib);
-            }
-        }
-    } else {
-        // Collect from kinema.toml
-        for pattern in &config.project.sources {
-            if let Ok(entries) = glob::glob(pattern) {
-                for entry in entries.flatten() {
-                    paths.push(entry);
-                }
-            }
-        }
-        for pattern in &config.project.libraries {
-            if let Ok(entries) = glob::glob(pattern) {
-                for entry in entries.flatten() {
-                    paths.push(entry);
-                }
-            }
-        }
         if let Some(b) = &config.project.board {
             board_path = Some(PathBuf::from(b));
         }
     }
 
-    (paths, board_path)
+    (paths, board_path, diags)
+}
+
+fn is_glob_pattern(pattern: &str) -> bool {
+    pattern.contains('*') || pattern.contains('?') || pattern.contains('[')
+}
+
+fn find_pattern_line(config_text: Option<&str>, pattern: &str) -> usize {
+    if let Some(text) = config_text {
+        let quoted = format!("\"{}\"", pattern);
+        for (idx, line) in text.lines().enumerate() {
+            if line.contains(&quoted) || line.contains(pattern) {
+                return idx + 1;
+            }
+        }
+    }
+    1
+}
+
+fn collect_config_patterns(
+    patterns: &[String],
+    kind: &str,
+    config_text: Option<&str>,
+    paths: &mut Vec<PathBuf>,
+    seen: &mut std::collections::HashSet<PathBuf>,
+    diags: &mut Vec<Diagnostic>,
+) {
+    for pattern in patterns {
+        let line = find_pattern_line(config_text, pattern);
+        if is_glob_pattern(pattern) {
+            match glob::glob(pattern) {
+                Ok(entries) => {
+                    let mut matched = 0usize;
+                    for entry in entries.flatten() {
+                        matched += 1;
+                        let key = entry.canonicalize().unwrap_or_else(|_| entry.clone());
+                        if seen.insert(key) {
+                            paths.push(entry);
+                        }
+                    }
+                    if matched == 0 {
+                        diags.push(Diagnostic {
+                            stage: "lint".into(),
+                            code: codes::IO_ERROR.into(),
+                            severity: "warning".into(),
+                            location: Some(SourceLocation {
+                                file: "kinema.toml".into(),
+                                line,
+                                col: 1,
+                            }),
+                            subject: Subject {
+                                kind: "file".into(),
+                                name: Some(pattern.clone()),
+                                path: None,
+                                id: None,
+                                ref_des: None,
+                                pad: None,
+                            },
+                            related: vec![],
+                            expected: None,
+                            actual: None,
+                            fix: None,
+                            message: format!(
+                                "Configured {} glob '{}' in kinema.toml matched no files",
+                                kind, pattern
+                            ),
+                        });
+                    }
+                }
+                Err(e) => {
+                    diags.push(Diagnostic {
+                        stage: "parse".into(),
+                        code: codes::IO_ERROR.into(),
+                        severity: "error".into(),
+                        location: Some(SourceLocation {
+                            file: "kinema.toml".into(),
+                            line,
+                            col: 1,
+                        }),
+                        subject: Subject {
+                            kind: "file".into(),
+                            name: Some(pattern.clone()),
+                            path: None,
+                            id: None,
+                            ref_des: None,
+                            pad: None,
+                        },
+                        related: vec![],
+                        expected: None,
+                        actual: None,
+                        fix: None,
+                        message: format!(
+                            "Invalid {} glob '{}' in kinema.toml: {}",
+                            kind, pattern, e
+                        ),
+                    });
+                }
+            }
+        } else {
+            let p = PathBuf::from(pattern);
+            if p.exists() {
+                let key = p.canonicalize().unwrap_or_else(|_| p.clone());
+                if seen.insert(key) {
+                    paths.push(p);
+                }
+            } else {
+                diags.push(Diagnostic {
+                    stage: "parse".into(),
+                    code: codes::IO_ERROR.into(),
+                    severity: "error".into(),
+                    location: Some(SourceLocation {
+                        file: "kinema.toml".into(),
+                        line,
+                        col: 1,
+                    }),
+                    subject: Subject {
+                        kind: "file".into(),
+                        name: Some(pattern.clone()),
+                        path: None,
+                        id: None,
+                        ref_des: None,
+                        pad: None,
+                    },
+                    related: vec![],
+                    expected: None,
+                    actual: None,
+                    fix: None,
+                    message: format!(
+                        "Configured {} path '{}' in kinema.toml does not exist",
+                        kind, pattern
+                    ),
+                });
+            }
+        }
+    }
 }
 
 pub fn load_source_files(paths: &[PathBuf]) -> Result<Vec<SourceFile>, LintReport> {

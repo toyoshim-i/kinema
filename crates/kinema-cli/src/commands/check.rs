@@ -1,4 +1,6 @@
-use super::common::{format_report, load_source_files, resolve_project_sources};
+use super::common::{
+    format_report, load_source_files, resolve_project_sources_with_diagnostics,
+};
 use super::CommandResult;
 use clap::ValueEnum;
 use kinema_elab::elaborate_sources;
@@ -48,10 +50,15 @@ pub fn run_check(args: &CheckArgs) -> CommandResult {
         }
     });
 
-    let (paths, board_path) = resolve_project_sources(&args.files);
+    let (paths, board_path, config_diags) = resolve_project_sources_with_diagnostics(&args.files, false);
     let source_files = match load_source_files(&paths) {
         Ok(f) => f,
-        Err(report) => {
+        Err(mut report) => {
+            if !config_diags.is_empty() {
+                let mut combined = config_diags;
+                combined.extend(report.diagnostics);
+                report = LintReport::from_diagnostics(combined);
+            }
             let output = format_report(&report, mode);
             let data = serde_json::to_value(&report).ok();
             return CommandResult {
@@ -63,16 +70,19 @@ pub fn run_check(args: &CheckArgs) -> CommandResult {
         }
     };
 
-    let mut all_diags = Vec::new();
+    let mut all_diags = config_diags;
 
     // 1. Parse stage only: already verified by load_source_files
     if args.stage == Some(Stage::Parse) {
         let report = LintReport::from_diagnostics(all_diags);
         let output = format_report(&report, mode);
         let data = serde_json::to_value(&report).ok();
-        let mut res = CommandResult::success(output);
-        res.data = data;
-        return res;
+        return CommandResult {
+            stdout: output,
+            stderr: String::new(),
+            success: report.ok,
+            data,
+        };
     }
 
     // 2. Fmt stage

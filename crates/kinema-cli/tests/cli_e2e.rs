@@ -594,6 +594,105 @@ endmodule
 }
 
 #[test]
+fn test_cli_check_reports_missing_config_paths_and_empty_globs() {
+    let temp_dir = std::env::temp_dir().join(format!(
+        "kinema_e2e_config_paths_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    std::fs::create_dir_all(temp_dir.join("src")).unwrap();
+
+    std::fs::write(
+        temp_dir.join("src/top.v"),
+        r#"(* prefix = "R" *)
+module res (
+    (* pad = "1", etype = "passive" *) inout A,
+    (* pad = "2", etype = "passive" *) inout B
+);
+endmodule
+module top ();
+    wire n1;
+    wire n2;
+    res r1 (.A(n1), .B(n2));
+    res r2 (.A(n1), .B(n2));
+endmodule
+"#,
+    )
+    .unwrap();
+
+    // 1. Nonexistent literal library path must produce an error pointing at kinema.toml
+    std::fs::write(
+        temp_dir.join("kinema.toml"),
+        r#"[project]
+name = "cfg_err"
+sources = ["src/*.v"]
+libraries = ["nonexistent/typo.v"]
+"#,
+    )
+    .unwrap();
+
+    let err_out = Command::new(env!("CARGO_BIN_EXE_kinema"))
+        .current_dir(&temp_dir)
+        .args(["check", "--stage", "lint", "--json"])
+        .output()
+        .expect("run kinema check with missing literal path");
+    assert!(
+        !err_out.status.success(),
+        "nonexistent literal library path in kinema.toml must fail check"
+    );
+    let err_json: serde_json::Value =
+        serde_json::from_str(&String::from_utf8_lossy(&err_out.stdout)).expect("valid JSON");
+    let diags = err_json["diagnostics"].as_array().unwrap();
+    assert!(
+        diags.iter().any(|d| {
+            d["code"] == "io-error"
+                && d["severity"] == "error"
+                && d["location"]["file"] == "kinema.toml"
+                && d["message"].as_str().unwrap_or("").contains("nonexistent/typo.v")
+        }),
+        "expected io-error pointing at kinema.toml, got: {:?}",
+        diags
+    );
+
+    // 2. Zero-match glob must emit a warning pointing at kinema.toml (without failing)
+    std::fs::write(
+        temp_dir.join("kinema.toml"),
+        r#"[project]
+name = "cfg_warn"
+sources = ["src/*.v"]
+libraries = ["empty_libs/*.v"]
+"#,
+    )
+    .unwrap();
+
+    let warn_out = Command::new(env!("CARGO_BIN_EXE_kinema"))
+        .current_dir(&temp_dir)
+        .args(["check", "--stage", "parse", "--json"])
+        .output()
+        .expect("run kinema check with empty glob");
+    let _ = std::fs::remove_dir_all(&temp_dir);
+
+    assert!(
+        warn_out.status.success(),
+        "empty glob warning must not fail check: {}",
+        String::from_utf8_lossy(&warn_out.stdout)
+    );
+    let warn_json: serde_json::Value =
+        serde_json::from_str(&String::from_utf8_lossy(&warn_out.stdout)).expect("valid JSON");
+    let warn_diags = warn_json["diagnostics"].as_array().unwrap();
+    assert!(
+        warn_diags.iter().any(|d| {
+            d["code"] == "io-error"
+                && d["severity"] == "warning"
+                && d["location"]["file"] == "kinema.toml"
+                && d["message"].as_str().unwrap_or("").contains("empty_libs/*.v")
+        }),
+        "expected io-error warning pointing at kinema.toml, got: {:?}",
+        warn_diags
+    );
+}
+
+#[test]
 fn test_cli_check_relative_fp_lib_table_kiprjmod() {
     let temp_dir = std::env::temp_dir().join(format!(
         "kinema_e2e_kiprjmod_{}",
