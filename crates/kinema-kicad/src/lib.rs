@@ -440,4 +440,24 @@ mod tests {
         let legacy_fp = explicit_resolver.resolve("Legacy_SO:SOIC-8_Legacy");
         assert!(legacy_fp.is_ok(), "Legacy_SO must be resolved via root table when config dir is explicitly specified: {:?}", legacy_fp.err());
     }
+
+    #[test]
+    fn test_fp_lib_table_parsing_with_empty_base_dir_kiprjmod() {
+        let table_str = r#"
+(fp_lib_table
+  (version 7)
+  (lib (name "mylib")(type "KiCad")(uri "${KIPRJMOD}/footprints/mylib.pretty")(options "")(descr ""))
+)
+"#;
+        // Path::new("fp-lib-table").parent() is Some(Path::new(""))
+        let empty_parent = std::path::Path::new("fp-lib-table").parent();
+        assert_eq!(empty_parent, Some(std::path::Path::new("")));
+
+        let table = FpLibTable::parse(table_str, empty_parent)
+            .expect("parse fp-lib-table with empty parent");
+        assert_eq!(
+            table.libraries.get("mylib"),
+            Some(&std::path::PathBuf::from("./footprints/mylib.pretty"))
+        );
+    }
 }

@@ -150,6 +150,7 @@ pub fn run_check(args: &CheckArgs) -> CommandResult {
         let project_dir = paths
             .first()
             .and_then(|p| p.parent())
+            .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
 
         let resolver_opts = FootprintResolverOptions {

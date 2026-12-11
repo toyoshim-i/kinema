@@ -354,3 +354,89 @@ fn test_cli_explain_subcommand() {
     assert_eq!(parsed["id"], "identity-missing");
     assert_eq!(parsed["category"], "rule");
 }
+
+#[test]
+fn test_cli_check_relative_fp_lib_table_kiprjmod() {
+    let temp_dir = std::env::temp_dir().join(format!(
+        "kinema_e2e_kiprjmod_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    std::fs::create_dir_all(temp_dir.join("src")).unwrap();
+    std::fs::create_dir_all(temp_dir.join("footprints/mylib.pretty")).unwrap();
+
+    std::fs::write(
+        temp_dir.join("kinema.toml"),
+        r#"[project]
+name = "kiprjmod_test"
+sources = ["src/*.v"]
+libraries = []
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        temp_dir.join("fp-lib-table"),
+        r#"(fp_lib_table
+  (version 7)
+  (lib (name "mylib")(type "KiCad")(uri "${KIPRJMOD}/footprints/mylib.pretty")(options "")(descr ""))
+)
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        temp_dir.join("footprints/mylib.pretty/MyPart.kicad_mod"),
+        r#"(footprint "MyPart"
+  (pad "1" smd rect (at -1 0) (size 1 1) (layers "F.Cu"))
+  (pad "2" smd rect (at 1 0) (size 1 1) (layers "F.Cu"))
+)
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        temp_dir.join("src/top.v"),
+        r#"(* prefix = "R", footprint = "mylib:MyPart" *)
+module my_res (
+    (* pad = "1", etype = "passive" *) inout A,
+    (* pad = "2", etype = "passive" *) inout B
+);
+endmodule
+module top ();
+    wire n1;
+    wire n2;
+    (* id = "r1", ref = "R1" *) my_res r1 (.A(n1), .B(n2));
+    (* id = "r2", ref = "R2" *) my_res r2 (.A(n1), .B(n2));
+endmodule
+"#,
+    )
+    .unwrap();
+
+    // 1. Implicit discovery of project fp-lib-table
+    let out1 = Command::new(env!("CARGO_BIN_EXE_kinema"))
+        .current_dir(&temp_dir)
+        .args(["check", "--stage", "lint"])
+        .output()
+        .expect("failed to execute kinema check --stage lint");
+    assert!(
+        out1.status.success(),
+        "implicit fp-lib-table discovery must resolve ${{KIPRJMOD}}: stdout={}, stderr={}",
+        String::from_utf8_lossy(&out1.stdout),
+        String::from_utf8_lossy(&out1.stderr)
+    );
+
+    // 2. Explicit relative --fp-lib-table fp-lib-table
+    let out2 = Command::new(env!("CARGO_BIN_EXE_kinema"))
+        .current_dir(&temp_dir)
+        .args(["check", "--stage", "lint", "--fp-lib-table", "fp-lib-table"])
+        .output()
+        .expect("failed to execute kinema check --stage lint --fp-lib-table fp-lib-table");
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    assert!(
+        out2.status.success(),
+        "relative --fp-lib-table must resolve ${{KIPRJMOD}}: stdout={}, stderr={}",
+        String::from_utf8_lossy(&out2.stdout),
+        String::from_utf8_lossy(&out2.stderr)
+    );
+}

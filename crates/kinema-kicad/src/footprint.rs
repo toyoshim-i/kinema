@@ -150,7 +150,13 @@ impl FpLibTable {
     }
 
     pub fn discover_project(start_dir: &Path) -> Option<Self> {
-        let mut curr = Some(start_dir);
+        let start = if start_dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            start_dir
+        };
+        let canonical_start = start.canonicalize().ok();
+        let mut curr = Some(canonical_start.as_deref().unwrap_or(start));
         while let Some(dir) = curr {
             let fp_table = dir.join("fp-lib-table");
             if fp_table.exists() {
@@ -245,7 +251,12 @@ impl FpLibTable {
                 if let Some(dir) = fp_dir {
                     inject_footprint_dir_vars(&mut env_vars, &dir);
                 }
-                return Self::parse_with_env(&content, table_path.parent(), &env_vars).ok();
+                let canonical_table = table_path.canonicalize().unwrap_or_else(|_| table_path.clone());
+                let base_dir = canonical_table
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .or(Some(Path::new(".")));
+                return Self::parse_with_env(&content, base_dir, &env_vars).ok();
             }
         }
 
@@ -640,10 +651,13 @@ fn expand_env_vars(s: &str, base_dir: Option<&Path>, extra_env: &HashMap<String,
                 var_name.push(vc);
             }
             if var_name == "KIPRJMOD" {
-                if let Some(base) = base_dir {
-                    out.push_str(&base.to_string_lossy());
-                } else {
-                    out.push('.');
+                match base_dir {
+                    Some(base) if !base.as_os_str().is_empty() => {
+                        out.push_str(&base.to_string_lossy());
+                    }
+                    _ => {
+                        out.push('.');
+                    }
                 }
             } else if let Some(val) = extra_env.get(&var_name) {
                 out.push_str(val);
