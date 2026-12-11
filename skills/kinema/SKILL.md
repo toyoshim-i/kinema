@@ -68,7 +68,7 @@ Run `kinema guide` to browse available documentation and topics.
 - **syntax-error**: Verilog syntax error during parsing. (`kinema explain syntax-error`)
 - **top-module**: No top module or multiple top modules found in project. (`kinema explain top-module`)
 - **undeclared-net**: Wire or net used without declaration. (`kinema explain undeclared-net`)
-- **undriven-net**: Net has only input/passive pins and no driving source. (`kinema explain undriven-net`)
+- **undriven-net**: Net has only input pins and no driving source. (`kinema explain undriven-net`)
 - **unit-invalid**: Invalid or missing unit on width or current attribute. (`kinema explain unit-invalid`)
 - **unknown-attr**: Unknown attribute, invalid target, unsupported etype, or malformed property. (`kinema explain unknown-attr`)
 - **unknown-param**: Unknown parameter passed to module instance. (`kinema explain unknown-param`)

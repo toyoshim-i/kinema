@@ -1,7 +1,7 @@
 ---
 id: undriven-net
 title: "Rule: undriven-net"
-summary: Net has only input/passive pins and no driving source.
+summary: Net has only input pins and no driving source.
 category: rule
 ---
 
@@ -14,7 +14,7 @@ Net '<net>' has no driving pins (only input pins)
 ```
 
 ## Root Cause
-A declared wire connects two or more component pins, but all connected pins are marked as `input` or `passive`. The net has no source pin with a driving electrical type (`output`, `power_out`, `bidirectional`, `power_in`, `open_collector`, `open_emitter`, or `tri_state`), and the net is not connected to a module port.
+A declared wire connects two or more component pins, but none of the connected pins has a driving electrical type (`output`, `power_out`, `bidirectional`, `power_in`, `open_collector`, `open_emitter`, `tri_state`, or `passive`), and the net is not connected to a module port.
 
 ## Remediation
 

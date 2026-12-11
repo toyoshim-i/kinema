@@ -736,4 +736,51 @@ endmodule
 "#;
         check_rule_triggered(code, "undriven-net");
     }
+
+    #[test]
+    fn test_rule_undriven_net_ignores_passive_nets() {
+        let code = r#"
+(* prefix = "R" *)
+module res (
+    (* pad = "1", etype = "passive" *) inout A,
+    (* pad = "2", etype = "passive" *) inout B
+);
+endmodule
+(* prefix = "C" *)
+module cap (
+    (* pad = "1", etype = "passive" *) inout A,
+    (* pad = "2", etype = "passive" *) inout B
+);
+endmodule
+(* prefix = "U" *)
+module mcu (
+    (* pad = "1", etype = "input" *) inout RUN,
+    (* pad = "2", etype = "power_in" *) inout VCC,
+    (* pad = "3", etype = "power_in" *) inout GND
+);
+endmodule
+module top ();
+    wire vcc;
+    wire gnd;
+    wire rc_node;
+    wire run_n;
+    res r1 (.A(vcc), .B(rc_node));
+    cap c1 (.A(rc_node), .B(gnd));
+    res r2 (.A(vcc), .B(run_n));
+    mcu u1 (.RUN(run_n), .VCC(vcc), .GND(gnd));
+endmodule
+"#;
+        let ast = parse("test.v", code).expect("parse should succeed");
+        let report = lint_source_files(&[ast]);
+        let undriven: Vec<_> = report
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "undriven-net")
+            .collect();
+        assert!(
+            undriven.is_empty(),
+            "Passive-only and input+passive nets must not trigger undriven-net, got: {:?}",
+            undriven
+        );
+    }
 }

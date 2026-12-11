@@ -1034,6 +1034,7 @@ fn check_module(
                             || port_etype == "open_collector"
                             || port_etype == "open_emitter"
                             || port_etype == "tri_state"
+                            || port_etype == "passive"
                         {
                             *net_drivers.entry(canonical_w.clone()).or_default() += 1;
                         }

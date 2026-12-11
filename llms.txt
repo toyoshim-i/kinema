@@ -59,7 +59,7 @@
 - [Rule: syntax-error](rules/syntax-error.md): Verilog syntax error during parsing.
 - [Rule: top-module](rules/top-module.md): No top module or multiple top modules found in project.
 - [Rule: undeclared-net](rules/undeclared-net.md): Wire or net used without declaration.
-- [Rule: undriven-net](rules/undriven-net.md): Net has only input/passive pins and no driving source.
+- [Rule: undriven-net](rules/undriven-net.md): Net has only input pins and no driving source.
 - [Rule: unit-invalid](rules/unit-invalid.md): Invalid or missing unit on width or current attribute.
 - [Rule: unknown-attr](rules/unknown-attr.md): Unknown attribute, invalid target, unsupported etype, or malformed property.
 - [Rule: unknown-param](rules/unknown-param.md): Unknown parameter passed to module instance.
