@@ -783,4 +783,34 @@ endmodule
             undriven
         );
     }
+
+    #[test]
+    fn test_value_attribute_allowed_on_leaf_and_instance() {
+        let code = r#"
+(* prefix = "C", mpn = "CL21A106KAYNNNE", value = "10u" *)
+module C0805_10U (
+    (* pad = "1", etype = "passive" *) inout A,
+    (* pad = "2", etype = "passive" *) inout B
+);
+endmodule
+module top ();
+    wire vcc;
+    wire gnd;
+    C0805_10U c1 (.A(vcc), .B(gnd));
+    (* value = "10u 16V" *) C0805_10U c2 (.A(vcc), .B(gnd));
+endmodule
+"#;
+        let ast = parse("test.v", code).expect("parse should succeed");
+        let report = lint_source_files(&[ast]);
+        let unknown: Vec<_> = report
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "unknown-attr")
+            .collect();
+        assert!(
+            unknown.is_empty(),
+            "value attribute must be valid on leaf modules and instances, got: {:?}",
+            unknown
+        );
+    }
 }

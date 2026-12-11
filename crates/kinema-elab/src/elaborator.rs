@@ -496,6 +496,9 @@ impl Elaborator {
                         }
                     }
 
+                    let mut leaf_value_attr: Option<String> = None;
+                    let mut inst_value_attr: Option<String> = None;
+
                     // Leaf module attrs
                     for attr in &target_mod.attrs {
                         match attr.key.as_str() {
@@ -506,6 +509,7 @@ impl Elaborator {
                             }
                             "footprint" => footprint = attr.value.clone(),
                             "mpn" => mpn = attr.value.clone(),
+                            "value" => leaf_value_attr = attr.value.clone().filter(|v| !v.is_empty()),
                             "property" => {
                                 if let Some(v) = &attr.value {
                                     if let Some((pk, pv)) = parse_property_attr(v) {
@@ -522,6 +526,7 @@ impl Elaborator {
                         match attr.key.as_str() {
                             "footprint" => footprint = attr.value.clone(),
                             "mpn" => mpn = attr.value.clone(),
+                            "value" => inst_value_attr = attr.value.clone().filter(|v| !v.is_empty()),
                             "id" => id = attr.value.clone(),
                             "ref" => ref_override = attr.value.clone(),
                             "dnp" => dnp = true,
@@ -536,7 +541,13 @@ impl Elaborator {
                         }
                     }
 
-                    let value = sub_params.get("value").cloned();
+                    let has_inst_value_param = inst.param_overrides.iter().any(|p| p.name == "value");
+                    let param_value = sub_params.get("value").cloned().filter(|v| !v.is_empty());
+                    let value = if has_inst_value_param {
+                        param_value.or(inst_value_attr).or(leaf_value_attr)
+                    } else {
+                        inst_value_attr.or(param_value).or(leaf_value_attr)
+                    };
 
                     // Determine refdes
                     let refdes = if let Some(r) = ref_override {

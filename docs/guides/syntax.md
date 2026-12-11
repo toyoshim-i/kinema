@@ -22,6 +22,7 @@ Kinema uses a strict structural subset of Verilog tailored specifically for prin
 | :--- | :--- | :--- | :--- |
 | `footprint` | Leaf, instance | KiCad footprint identifier | `(* footprint = "Resistor_SMD:R_0603_1608Metric" *)` |
 | `mpn` | Leaf, instance | Manufacturer part number | `(* mpn = "NE555DR" *)` |
+| `value` | Leaf, instance | Human-readable component value | `(* value = "10u" *)` |
 | `prefix` | Leaf module | Reference prefix | `(* prefix = "U" *)` |
 | `pad` | Leaf port | Physical pad number(s) | `(* pad = "1" *)` |
 | `etype` | Port | Electrical pin type | `(* etype = "power_in" *)` |
@@ -40,7 +41,7 @@ Kinema uses a strict structural subset of Verilog tailored specifically for prin
 
 ### Leaf Module
 ```verilog
-(* footprint = "LED_SMD:LED_0603_1608Metric", prefix = "D", property = "LCSC PN=C546649" *)
+(* footprint = "LED_SMD:LED_0603_1608Metric", prefix = "D", value = "RED", property = "LCSC PN=C546649" *)
 module LED_RED (
     (* pad = "1", etype = "passive" *) inout K,
     (* pad = "2", etype = "passive" *) inout A

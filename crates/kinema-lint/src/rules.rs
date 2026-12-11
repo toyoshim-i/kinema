@@ -1464,6 +1464,7 @@ fn check_attr_target(attr: &Attr, target_kind: &str, is_leaf: bool, diags: &mut 
     let valid = match attr.key.as_str() {
         "footprint" => (target_kind == "module" && is_leaf) || target_kind == "instance",
         "mpn" => (target_kind == "module" && is_leaf) || target_kind == "instance",
+        "value" => (target_kind == "module" && is_leaf) || target_kind == "instance",
         "prefix" => target_kind == "module" && is_leaf,
         "pad" => target_kind == "port" && is_leaf,
         "etype" => target_kind == "port",

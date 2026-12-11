@@ -517,6 +517,50 @@ endmodule
     }
 
     #[test]
+    fn test_value_attribute_precedence() {
+        let code = r#"
+            (* prefix = "C", mpn = "CL21A106KAYNNNE", value = "10u" *)
+            module C0805_10U (
+                (* pad = "1", etype = "passive" *) inout A,
+                (* pad = "2", etype = "passive" *) inout B
+            );
+            endmodule
+
+            (* prefix = "R", mpn = "RC0603FR-0710KL", value = "10k_attr" *)
+            module R0603 #(parameter value = "10k_param") (
+                (* pad = "1", etype = "passive" *) inout A,
+                (* pad = "2", etype = "passive" *) inout B
+            );
+            endmodule
+
+            module Top ();
+                wire n1;
+                wire n2;
+                C0805_10U C1 (.A(n1), .B(n2));
+                (* value = "10u 16V" *) C0805_10U C2 (.A(n1), .B(n2));
+                R0603 R1 (.A(n1), .B(n2));
+                (* value = "22k_inst_attr" *) R0603 R2 (.A(n1), .B(n2));
+                (* value = "22k_inst_attr" *) R0603 #(.value("47k_inst_param")) R3 (.A(n1), .B(n2));
+            endmodule
+        "#;
+        let ast = parse("value_attr.v", code).expect("parse");
+        let ir = elaborate_source(&ast).expect("elaborate");
+        let by_ref = |r: &str| ir.components.iter().find(|c| c.refdes == r).unwrap();
+
+        // Leaf value attribute is used instead of falling back to MPN
+        assert_eq!(by_ref("C1").value.as_deref(), Some("10u"));
+        assert_eq!(by_ref("C1").mpn.as_deref(), Some("CL21A106KAYNNNE"));
+        // Instance value attribute overrides leaf value attribute
+        assert_eq!(by_ref("C2").value.as_deref(), Some("10u 16V"));
+        // Default parameter beats leaf value attribute
+        assert_eq!(by_ref("R1").value.as_deref(), Some("10k_param"));
+        // Instance value attribute overrides default parameter
+        assert_eq!(by_ref("R2").value.as_deref(), Some("22k_inst_attr"));
+        // Instance value parameter overrides instance value attribute
+        assert_eq!(by_ref("R3").value.as_deref(), Some("47k_inst_param"));
+    }
+
+    #[test]
     fn test_std_diode_and_led_pad1_is_cathode() {
         let std_path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../lib/std.v");
         let std_content = std::fs::read_to_string(std_path).expect("read lib/std.v");
