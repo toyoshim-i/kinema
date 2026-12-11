@@ -176,15 +176,32 @@ fn test_cli_graph() {
         }
     }
 
-    // Power/ground symbols must be emitted for VCC and GND pins
+    // Power/ground symbols must be emitted as netlistsvg vcc/gnd cells with port A
     assert!(
-        cells.values().any(|c| c["type"] == "VCC" && c["attributes"]["power_symbol"] == 1),
-        "VCC power symbol cells must be emitted by default"
+        cells.values().any(|c| {
+            c["type"] == "vcc"
+                && c["attributes"]["power_symbol"] == 1
+                && c["attributes"]["ref"] == "VCC"
+                && c["connections"]["A"].is_array()
+        }),
+        "VCC power symbol cells must be emitted as type=vcc with port A"
     );
     assert!(
-        cells.values().any(|c| c["type"] == "GND" && c["attributes"]["power_symbol"] == 1),
-        "GND power symbol cells must be emitted by default"
+        cells.values().any(|c| {
+            c["type"] == "gnd"
+                && c["attributes"]["power_symbol"] == 1
+                && c["attributes"]["ref"] == "GND"
+                && c["connections"]["A"].is_array()
+        }),
+        "GND power symbol cells must be emitted as type=gnd with port A"
     );
+    // 2-pin passives must use netlistsvg analog symbol types with ref/value attributes
+    assert_eq!(cells["C1"]["type"], "c_v");
+    assert_eq!(cells["C1"]["attributes"]["ref"], "C1");
+    assert_eq!(cells["C1"]["attributes"]["value"], "100n");
+    assert_eq!(cells["R1"]["type"], "r_v");
+    assert_eq!(cells["R1"]["attributes"]["ref"], "R1");
+    assert_eq!(cells["R1"]["attributes"]["value"], "10k");
 
     // 2. --flat --no-power-symbols: continuous power/ground wires with shared bit IDs
     let flat_out = kinema_cmd()
@@ -589,6 +606,99 @@ endmodule
     assert!(out_dir.join("power_stage.json").exists());
     assert!(out_dir.join("signal_stage.json").exists());
     assert!(!out_dir.join("res.json").exists(), "leaf modules must not get sheets");
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn test_cli_graph_single_file_loads_sibling_sources() {
+    let temp_dir = std::env::temp_dir().join(format!(
+        "kinema_e2e_graph_siblings_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    std::fs::create_dir_all(temp_dir.join("src")).unwrap();
+    std::fs::create_dir_all(temp_dir.join("lib")).unwrap();
+
+    std::fs::write(
+        temp_dir.join("kinema.toml"),
+        r#"[project]
+name = "sibling_test"
+sources = ["src/*.v"]
+libraries = ["lib/*.v"]
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        temp_dir.join("lib/parts.v"),
+        r#"(* prefix = "D", value = "1N5819" *)
+module diode_part (
+    (* pad = "1", etype = "passive" *) inout K,
+    (* pad = "2", etype = "passive" *) inout A
+);
+endmodule
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        temp_dir.join("src/power.v"),
+        r#"module power (
+    (* etype = "power_in" *) inout VIN,
+    (* etype = "power_out" *) inout VOUT
+);
+    diode_part d_prot (.A(VIN), .K(VOUT));
+endmodule
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        temp_dir.join("src/top.v"),
+        r#"module top ();
+    wire vin;
+    wire vout;
+    power pwr (.VIN(vin), .VOUT(vout));
+endmodule
+"#,
+    )
+    .unwrap();
+
+    // 1. kinema graph src/top.v must load sibling src/power.v
+    let top_out = Command::new(env!("CARGO_BIN_EXE_kinema"))
+        .current_dir(&temp_dir)
+        .args(["graph", "src/top.v"])
+        .output()
+        .expect("run kinema graph src/top.v");
+    assert!(
+        top_out.status.success(),
+        "kinema graph src/top.v must load sibling sources: {}",
+        String::from_utf8_lossy(&top_out.stderr)
+    );
+    let top_json: serde_json::Value =
+        serde_json::from_str(&String::from_utf8_lossy(&top_out.stdout)).expect("valid JSON");
+    assert!(top_json["modules"]["top"]["cells"]["pwr"].is_object());
+
+    // 2. kinema graph src/power.v infers and renders the power sheet with diode symbol d_v
+    let pwr_out = Command::new(env!("CARGO_BIN_EXE_kinema"))
+        .current_dir(&temp_dir)
+        .args(["graph", "src/power.v"])
+        .output()
+        .expect("run kinema graph src/power.v");
+    assert!(
+        pwr_out.status.success(),
+        "kinema graph src/power.v failed: {}",
+        String::from_utf8_lossy(&pwr_out.stderr)
+    );
+    let pwr_json: serde_json::Value =
+        serde_json::from_str(&String::from_utf8_lossy(&pwr_out.stdout)).expect("valid JSON");
+    let d_cell = &pwr_json["modules"]["power"]["cells"]["d_prot"];
+    assert_eq!(d_cell["type"], "d_v");
+    assert_eq!(d_cell["attributes"]["ref"], "d_prot");
+    assert_eq!(d_cell["attributes"]["value"], "1N5819");
+    assert!(d_cell["connections"]["A"].is_array());
+    assert!(d_cell["connections"]["B"].is_array());
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }

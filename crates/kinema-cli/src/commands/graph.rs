@@ -1,7 +1,10 @@
-use super::common::{format_report, load_source_files, resolve_project_sources};
+use super::common::{
+    format_report, load_source_files, resolve_project_sources_with_diagnostics,
+};
 use super::CommandResult;
 use kinema_elab::{elaborate_sources, FlatNetlistIR};
-use kinema_syntax::ast::{Expr, Item, ModuleDef, RefExpr, RefIndex, SourceFile};
+use kinema_lint::diagnostic::LintReport;
+use kinema_syntax::ast::{Expr, Instance, Item, ModuleDef, RefExpr, RefIndex, SourceFile};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
@@ -26,7 +29,21 @@ impl Default for GraphOptions {
 }
 
 pub fn run_graph(files: &[String], opts: GraphOptions) -> CommandResult {
-    let (paths, _) = resolve_project_sources(files);
+    let (paths, _, config_diags) = resolve_project_sources_with_diagnostics(files, true);
+    let config_errors: Vec<_> = config_diags
+        .iter()
+        .filter(|d| d.severity == "error")
+        .cloned()
+        .collect();
+    if !config_errors.is_empty() {
+        let report = LintReport::from_diagnostics(config_diags);
+        let output = format_report(&report, agent_man::RenderMode::Json);
+        let data = serde_json::to_value(&report).ok();
+        let mut res = CommandResult::error(output);
+        res.data = data;
+        return res;
+    }
+
     let source_files = match load_source_files(&paths) {
         Ok(f) => f,
         Err(report) => {
@@ -44,6 +61,13 @@ pub fn run_graph(files: &[String], opts: GraphOptions) -> CommandResult {
     };
 
     let module_map = collect_modules(&source_files);
+
+    // If a single source file was specified without --module, infer target module from it
+    let inferred_module = if opts.module.is_none() && !opts.flat && opts.out_dir.is_none() {
+        infer_module_from_specified_file(files, &paths, &source_files, &ir.top_module)
+    } else {
+        None
+    };
 
     if let Some(out_dir) = &opts.out_dir {
         if let Err(e) = fs::create_dir_all(out_dir) {
@@ -122,7 +146,11 @@ pub fn run_graph(files: &[String], opts: GraphOptions) -> CommandResult {
     let yosys_json = if opts.flat {
         generate_flat_yosys_json(&ir, opts.power_symbols)
     } else {
-        let target_name = opts.module.as_deref().unwrap_or(&ir.top_module);
+        let target_name = opts
+            .module
+            .as_deref()
+            .or(inferred_module.as_deref())
+            .unwrap_or(&ir.top_module);
         match module_map.get(target_name) {
             Some(&m) if is_hierarchical_module(m) => {
                 generate_module_yosys_json(m, &module_map, opts.power_symbols)
@@ -148,6 +176,42 @@ pub fn run_graph(files: &[String], opts: GraphOptions) -> CommandResult {
     res
 }
 
+fn infer_module_from_specified_file(
+    specified_files: &[String],
+    paths: &[PathBuf],
+    source_files: &[SourceFile],
+    top_module: &str,
+) -> Option<String> {
+    let non_empty: Vec<&str> = specified_files
+        .iter()
+        .map(|s| s.as_str())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if non_empty.len() != 1 {
+        return None;
+    }
+    let target_path = PathBuf::from(non_empty[0]);
+    let target_canon = target_path.canonicalize().unwrap_or_else(|_| target_path.clone());
+    let idx = paths.iter().position(|p| {
+        let c = p.canonicalize().unwrap_or_else(|_| p.clone());
+        c == target_canon
+    })?;
+    let sf = source_files.get(idx)?;
+    let hier_mods: Vec<&str> = sf
+        .modules
+        .iter()
+        .filter(|m| is_hierarchical_module(m))
+        .map(|m| m.name.as_str())
+        .collect();
+    if hier_mods.contains(&top_module) {
+        Some(top_module.to_string())
+    } else if hier_mods.len() == 1 {
+        Some(hier_mods[0].to_string())
+    } else {
+        None
+    }
+}
+
 fn collect_modules<'a>(source_files: &'a [SourceFile]) -> BTreeMap<&'a str, &'a ModuleDef> {
     let mut map = BTreeMap::new();
     for sf in source_files {
@@ -160,6 +224,48 @@ fn collect_modules<'a>(source_files: &'a [SourceFile]) -> BTreeMap<&'a str, &'a 
 
 fn is_hierarchical_module(m: &ModuleDef) -> bool {
     m.name != "join" && !m.items.is_empty()
+}
+
+fn analog_symbol_type(prefix: &str, module_name: &str, port_count: usize) -> Option<&'static str> {
+    if port_count != 2 {
+        return None;
+    }
+    match prefix {
+        "R" => Some("r_v"),
+        "C" => Some("c_v"),
+        "L" => Some("l_v"),
+        "D" => Some("d_v"),
+        _ => match module_name {
+            "R" => Some("r_v"),
+            "C" => Some("c_v"),
+            "L" => Some("l_v"),
+            "D" | "LED" => Some("d_v"),
+            _ => None,
+        },
+    }
+}
+
+fn map_analog_port_names(symbol_type: &str, original_ports: &[&str]) -> Vec<String> {
+    if original_ports.len() != 2 {
+        return original_ports.iter().map(|s| s.to_string()).collect();
+    }
+    if symbol_type == "d_v" {
+        let p0 = original_ports[0];
+        let p1 = original_ports[1];
+        if p0.eq_ignore_ascii_case("K") && p1.eq_ignore_ascii_case("A") {
+            return vec!["B".to_string(), "A".to_string()];
+        }
+        if p0.eq_ignore_ascii_case("A") && p1.eq_ignore_ascii_case("K") {
+            return vec!["A".to_string(), "B".to_string()];
+        }
+    }
+    if original_ports[0] == "A" && original_ports[1] == "B" {
+        return vec!["A".to_string(), "B".to_string()];
+    }
+    if original_ports[0] == "B" && original_ports[1] == "A" {
+        return vec!["B".to_string(), "A".to_string()];
+    }
+    vec!["A".to_string(), "B".to_string()]
 }
 
 fn generate_flat_yosys_json(ir: &FlatNetlistIR, power_symbols: bool) -> serde_json::Value {
@@ -206,9 +312,17 @@ fn generate_flat_yosys_json(ir: &FlatNetlistIR, power_symbols: bool) -> serde_js
         let mut conn = serde_json::Map::new();
         let mut port_dirs = serde_json::Map::new();
 
-        for pad in &comp.pads {
+        let analog_type = analog_symbol_type(&comp.prefix, &comp.module_name, comp.pads.len());
+        let orig_port_names: Vec<&str> = comp.pads.iter().map(|p| p.port_name.as_str()).collect();
+        let emitted_port_names: Vec<String> = if let Some(sym) = analog_type {
+            map_analog_port_names(sym, &orig_port_names)
+        } else {
+            orig_port_names.iter().map(|s| s.to_string()).collect()
+        };
+
+        for (pad, emitted_port) in comp.pads.iter().zip(emitted_port_names.into_iter()) {
             let dir = etype_to_port_direction(&pad.etype);
-            port_dirs.insert(pad.port_name.clone(), serde_json::json!(dir));
+            port_dirs.insert(emitted_port.clone(), serde_json::json!(dir));
 
             if let Some(net_name) = pad_to_net.get(&(comp.refdes.clone(), pad.port_name.clone())) {
                 if power_nets.contains(net_name) {
@@ -220,27 +334,36 @@ fn generate_flat_yosys_json(ir: &FlatNetlistIR, power_symbols: bool) -> serde_js
                         &mut cells,
                         &mut netnames,
                     );
-                    conn.insert(pad.port_name.clone(), serde_json::json!([bit_id]));
+                    conn.insert(emitted_port, serde_json::json!([bit_id]));
                 } else if let Some(&bit_id) = net_to_bit.get(net_name) {
-                    conn.insert(pad.port_name.clone(), serde_json::json!([bit_id]));
+                    conn.insert(emitted_port, serde_json::json!([bit_id]));
                 } else {
-                    conn.insert(pad.port_name.clone(), serde_json::json!([]));
+                    conn.insert(emitted_port, serde_json::json!([]));
                 }
             } else {
-                conn.insert(pad.port_name.clone(), serde_json::json!([]));
+                conn.insert(emitted_port, serde_json::json!([]));
             }
         }
 
+        let display_val = comp
+            .value
+            .as_deref()
+            .or(comp.mpn.as_deref())
+            .unwrap_or(&comp.module_name);
+
+        let mut attrs = serde_json::Map::new();
+        attrs.insert("ref".into(), serde_json::json!(comp.refdes));
+        attrs.insert("value".into(), serde_json::json!(display_val));
+        attrs.insert("module".into(), serde_json::json!(comp.module_name));
+
         let mut cell_obj = serde_json::Map::new();
-        cell_obj.insert("type".into(), serde_json::json!(comp.module_name));
+        cell_obj.insert(
+            "type".into(),
+            serde_json::json!(analog_type.unwrap_or(&comp.module_name)),
+        );
         cell_obj.insert("port_directions".into(), serde_json::Value::Object(port_dirs));
         cell_obj.insert("connections".into(), serde_json::Value::Object(conn));
-        if let Some(val) = &comp.value {
-            cell_obj.insert(
-                "attributes".into(),
-                serde_json::json!({ "value": val }),
-            );
-        }
+        cell_obj.insert("attributes".into(), serde_json::Value::Object(attrs));
         cells.insert(comp.refdes.clone(), serde_json::Value::Object(cell_obj));
     }
 
@@ -256,6 +379,55 @@ fn generate_flat_yosys_json(ir: &FlatNetlistIR, power_symbols: bool) -> serde_js
         "creator": "kinema",
         "modules": modules
     })
+}
+
+fn resolve_instance_value(inst: &Instance, target: Option<&ModuleDef>) -> Option<String> {
+    let inst_param_val = inst
+        .param_overrides
+        .iter()
+        .find(|p| p.name == "value")
+        .map(|p| p.value.clone())
+        .filter(|v| !v.is_empty());
+    let inst_attr_val = inst
+        .attrs
+        .iter()
+        .find(|a| a.key == "value")
+        .and_then(|a| a.value.clone())
+        .filter(|v| !v.is_empty());
+    let leaf_param_val = target.and_then(|t| {
+        t.params
+            .iter()
+            .find(|p| p.name == "value")
+            .map(|p| p.value.clone())
+            .filter(|v| !v.is_empty())
+    });
+    let leaf_attr_val = target.and_then(|t| {
+        t.attrs
+            .iter()
+            .find(|a| a.key == "value")
+            .and_then(|a| a.value.clone())
+            .filter(|v| !v.is_empty())
+    });
+    let inst_mpn = inst
+        .attrs
+        .iter()
+        .find(|a| a.key == "mpn")
+        .and_then(|a| a.value.clone())
+        .filter(|v| !v.is_empty());
+    let leaf_mpn = target.and_then(|t| {
+        t.attrs
+            .iter()
+            .find(|a| a.key == "mpn")
+            .and_then(|a| a.value.clone())
+            .filter(|v| !v.is_empty())
+    });
+
+    inst_param_val
+        .or(inst_attr_val)
+        .or(leaf_param_val)
+        .or(leaf_attr_val)
+        .or(inst_mpn)
+        .or(leaf_mpn)
 }
 
 fn generate_module_yosys_json(
@@ -419,6 +591,33 @@ fn generate_module_yosys_json(
         }
 
         let target = module_map.get(inst.module_name.as_str()).copied();
+        let is_leaf = target.is_some_and(|t| t.items.is_empty());
+        let prefix = target
+            .and_then(|t| {
+                t.attrs
+                    .iter()
+                    .find(|a| a.key == "prefix")
+                    .and_then(|a| a.value.as_deref())
+            })
+            .unwrap_or("");
+
+        let analog_type = if is_leaf {
+            analog_symbol_type(prefix, &inst.module_name, inst.connections.len())
+        } else {
+            None
+        };
+
+        let orig_port_names: Vec<&str> = inst
+            .connections
+            .iter()
+            .map(|c| c.port_name.as_str())
+            .collect();
+        let emitted_port_names: Vec<String> = if let Some(sym) = analog_type {
+            map_analog_port_names(sym, &orig_port_names)
+        } else {
+            orig_port_names.iter().map(|s| s.to_string()).collect()
+        };
+
         let cell_name = inst
             .attrs
             .iter()
@@ -429,7 +628,7 @@ fn generate_module_yosys_json(
         let mut conn_map = serde_json::Map::new();
         let mut port_dirs = serde_json::Map::new();
 
-        for conn in &inst.connections {
+        for (conn, emitted_port) in inst.connections.iter().zip(emitted_port_names.into_iter()) {
             let etype = target
                 .and_then(|t| t.ports.iter().find(|p| p.name == conn.port_name))
                 .and_then(|p| {
@@ -440,7 +639,7 @@ fn generate_module_yosys_json(
                 })
                 .unwrap_or("input");
             let dir = etype_to_port_direction(etype);
-            port_dirs.insert(conn.port_name.clone(), serde_json::json!(dir));
+            port_dirs.insert(emitted_port.clone(), serde_json::json!(dir));
 
             let mut bit_ids = Vec::new();
             if let Some(expr) = &conn.expr {
@@ -462,13 +661,26 @@ fn generate_module_yosys_json(
                     }
                 }
             }
-            conn_map.insert(conn.port_name.clone(), serde_json::json!(bit_ids));
+            conn_map.insert(emitted_port, serde_json::json!(bit_ids));
+        }
+
+        let mut attrs = serde_json::Map::new();
+        attrs.insert("ref".into(), serde_json::json!(cell_name));
+        attrs.insert("module".into(), serde_json::json!(inst.module_name));
+        if is_leaf {
+            let resolved_val = resolve_instance_value(inst, target)
+                .unwrap_or_else(|| inst.module_name.clone());
+            attrs.insert("value".into(), serde_json::json!(resolved_val));
         }
 
         let mut cell_obj = serde_json::Map::new();
-        cell_obj.insert("type".into(), serde_json::json!(inst.module_name));
+        cell_obj.insert(
+            "type".into(),
+            serde_json::json!(analog_type.unwrap_or(&inst.module_name)),
+        );
         cell_obj.insert("port_directions".into(), serde_json::Value::Object(port_dirs));
         cell_obj.insert("connections".into(), serde_json::Value::Object(conn_map));
+        cell_obj.insert("attributes".into(), serde_json::Value::Object(attrs));
         cells.insert(cell_name, serde_json::Value::Object(cell_obj));
     }
 
@@ -525,16 +737,26 @@ fn emit_power_symbol(
     let count = power_sym_counts.entry(net_name.to_string()).or_insert(0);
     *count += 1;
     let sym_cell_name = format!("{}#{}", net_name, *count);
+    let sym_type = if is_ground_net_name(net_name) {
+        "gnd"
+    } else {
+        "vcc"
+    };
     let sym_dir = if pin_dir == "output" { "input" } else { "output" };
 
     cells.insert(
         sym_cell_name.clone(),
         serde_json::json!({
-            "type": net_name,
-            "hide_name": 1,
-            "port_directions": { "Y": sym_dir },
-            "connections": { "Y": [bit_id] },
-            "attributes": { "power_symbol": 1 }
+            "type": sym_type,
+            "hide_name": 0,
+            "port_directions": { "A": sym_dir },
+            "connections": { "A": [bit_id] },
+            "attributes": {
+                "ref": net_name,
+                "value": net_name,
+                "net": net_name,
+                "power_symbol": 1
+            }
         }),
     );
     netnames.insert(
@@ -589,18 +811,23 @@ fn expand_expr_bits(expr: &Expr, bus_widths: &HashMap<String, (u32, u32)>) -> Ve
     }
 }
 
-fn is_power_net_name(name: &str) -> bool {
+fn is_ground_net_name(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
     matches!(
         upper.as_str(),
-        "GND"
-            | "AGND"
-            | "DGND"
-            | "PGND"
-            | "VSS"
-            | "AVSS"
-            | "DVSS"
-            | "VCC"
+        "GND" | "AGND" | "DGND" | "PGND" | "VSS" | "AVSS" | "DVSS"
+    ) || upper.starts_with("GND_")
+        || upper.starts_with("VSS_")
+}
+
+fn is_power_net_name(name: &str) -> bool {
+    if is_ground_net_name(name) {
+        return true;
+    }
+    let upper = name.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "VCC"
             | "VDD"
             | "AVDD"
             | "DVDD"
@@ -615,8 +842,7 @@ fn is_power_net_name(name: &str) -> bool {
             | "V3V3"
             | "V5V"
             | "V1V8"
-    ) || upper.starts_with("GND_")
-        || upper.starts_with("VCC_")
+    ) || upper.starts_with("VCC_")
         || upper.starts_with("VDD_")
         || upper.starts_with("3V3_")
         || upper.starts_with("5V_")

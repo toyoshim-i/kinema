@@ -30,17 +30,17 @@ Kinema completely bypasses schematic capture: your Verilog description in `src/`
   ```
 
 ## Stage 3: Visual Review
-- Generate netlist graph and render with `netlistsvg` (hierarchical with power/ground symbols by default):
+- Generate netlist graph and render with `netlistsvg` (hierarchical with analog R/C/L/D and `vcc`/`gnd` symbols by default):
   ```bash
-  kinema graph src/top.v > target/graph.json
-  netlistsvg target/graph.json -o target/schematic.svg
+  kinema graph > target/graph.json
+  netlistsvg target/graph.json -o target/schematic.svg --skin analog.svg
   ```
 - For multi-module boards, emit one JSON sheet per module into a directory:
   ```bash
   kinema graph --out-dir target/graph
-  for f in target/graph/*.json; do netlistsvg "$f" -o "${f%.json}.svg"; done
+  for f in target/graph/*.json; do netlistsvg "$f" -o "${f%.json}.svg" --skin analog.svg; done
   ```
-- Use `--module <name>` for a single sub-module sheet, `--flat` for a flattened view, or `--no-power-symbols` to keep power/ground nets as continuous wires.
+- Use `--module <name>` (or `kinema graph src/<module>.v`) for a single sub-module sheet, `--flat` for a flattened view, or `--no-power-symbols` to keep power/ground nets as continuous wires.
 - **Human Gate**: Present the schematic SVG and bill of materials (BOM) to the human user for visual confirmation.
 
 ## Stage 4: Netlist Synchronization
