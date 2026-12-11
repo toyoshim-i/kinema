@@ -486,29 +486,42 @@ pub fn parse_kicad_mod(content: &str) -> Result<FootprintInfo, String> {
     let mut pads = Vec::new();
     let mut seen_pads = HashSet::new();
 
+    // Find top-level (footprint ...) or (module ...) S-expression
+    skip_ws(bytes, &mut cursor);
     while cursor < bytes.len() {
-        if cursor + 10 <= bytes.len() && &bytes[cursor..cursor + 10] == b"(footprint" {
-            cursor += 10;
-            fp_name = extract_next_string(bytes, &mut cursor);
-            break;
-        } else if cursor + 7 <= bytes.len() && &bytes[cursor..cursor + 7] == b"(module" {
-            cursor += 7;
-            fp_name = extract_next_string(bytes, &mut cursor);
-            break;
-        }
-        cursor += 1;
-    }
-
-    while cursor < bytes.len() {
-        if cursor + 4 <= bytes.len() && &bytes[cursor..cursor + 4] == b"(pad" {
-            cursor += 4;
-            let pad_num = extract_next_string(bytes, &mut cursor);
-            if !pad_num.is_empty() && seen_pads.insert(pad_num.clone()) {
-                pads.push(pad_num);
+        if bytes[cursor] == b'(' {
+            cursor += 1;
+            let head = read_sexpr_atom(bytes, &mut cursor);
+            if head == "footprint" || head == "module" {
+                fp_name = read_sexpr_atom(bytes, &mut cursor);
+                break;
+            } else {
+                skip_sexpr_rest(bytes, &mut cursor);
             }
         } else {
-            cursor += 1;
+            // Skip stray token or string
+            let _ = read_sexpr_atom(bytes, &mut cursor);
         }
+        skip_ws(bytes, &mut cursor);
+    }
+
+    // Iterate over direct children of the (footprint ...) / (module ...) list
+    skip_ws(bytes, &mut cursor);
+    while cursor < bytes.len() && bytes[cursor] != b')' {
+        if bytes[cursor] == b'(' {
+            cursor += 1;
+            let head = read_sexpr_atom(bytes, &mut cursor);
+            if head == "pad" {
+                let pad_num = read_sexpr_atom(bytes, &mut cursor);
+                if !pad_num.is_empty() && seen_pads.insert(pad_num.clone()) {
+                    pads.push(pad_num);
+                }
+            }
+            skip_sexpr_rest(bytes, &mut cursor);
+        } else {
+            let _ = read_sexpr_atom(bytes, &mut cursor);
+        }
+        skip_ws(bytes, &mut cursor);
     }
 
     Ok(FootprintInfo {
@@ -516,6 +529,85 @@ pub fn parse_kicad_mod(content: &str) -> Result<FootprintInfo, String> {
         pad_count: pads.len(),
         pads,
     })
+}
+
+fn skip_ws(bytes: &[u8], cursor: &mut usize) {
+    while *cursor < bytes.len() && bytes[*cursor].is_ascii_whitespace() {
+        *cursor += 1;
+    }
+}
+
+fn read_sexpr_atom(bytes: &[u8], cursor: &mut usize) -> String {
+    skip_ws(bytes, cursor);
+    if *cursor >= bytes.len() || bytes[*cursor] == b'(' || bytes[*cursor] == b')' {
+        return String::new();
+    }
+    if bytes[*cursor] == b'"' {
+        *cursor += 1;
+        let mut out = String::new();
+        while *cursor < bytes.len() {
+            let b = bytes[*cursor];
+            *cursor += 1;
+            if b == b'\\' && *cursor < bytes.len() {
+                let esc = bytes[*cursor];
+                *cursor += 1;
+                match esc {
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    _ => out.push(esc as char),
+                }
+            } else if b == b'"' {
+                break;
+            } else {
+                // Collect UTF-8 safely by slicing contiguous non-escape/non-quote bytes
+                let start = *cursor - 1;
+                while *cursor < bytes.len() && bytes[*cursor] != b'"' && bytes[*cursor] != b'\\' {
+                    *cursor += 1;
+                }
+                out.push_str(&String::from_utf8_lossy(&bytes[start..*cursor]));
+            }
+        }
+        out
+    } else {
+        let start = *cursor;
+        while *cursor < bytes.len()
+            && !bytes[*cursor].is_ascii_whitespace()
+            && bytes[*cursor] != b'('
+            && bytes[*cursor] != b')'
+        {
+            *cursor += 1;
+        }
+        String::from_utf8_lossy(&bytes[start..*cursor]).to_string()
+    }
+}
+
+/// Skip tokens until the matching closing ')' of the current S-expression list.
+fn skip_sexpr_rest(bytes: &[u8], cursor: &mut usize) {
+    let mut depth = 1usize;
+    while *cursor < bytes.len() && depth > 0 {
+        let b = bytes[*cursor];
+        if b == b'"' {
+            *cursor += 1;
+            while *cursor < bytes.len() {
+                let sb = bytes[*cursor];
+                *cursor += 1;
+                if sb == b'\\' && *cursor < bytes.len() {
+                    *cursor += 1;
+                } else if sb == b'"' {
+                    break;
+                }
+            }
+        } else if b == b'(' {
+            depth += 1;
+            *cursor += 1;
+        } else if b == b')' {
+            depth -= 1;
+            *cursor += 1;
+        } else {
+            *cursor += 1;
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]

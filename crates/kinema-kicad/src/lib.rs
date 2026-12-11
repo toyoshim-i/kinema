@@ -460,4 +460,26 @@ mod tests {
             Some(&std::path::PathBuf::from("./footprints/mylib.pretty"))
         );
     }
+
+    #[test]
+    fn test_parse_kicad_mod_ignores_strings_and_pad_prefix_keywords() {
+        let mod_content = r#"(footprint "QFN-4-1EP"
+  (descr "QFN-4 (pads 0.78x0.22) with \"(pad 99)\" escaped text")
+  (tags "QFN (pad_test)")
+  (pad_to_paste_clearance -0.05)
+  (pad_to_mask_clearance 0.1)
+  (pad "1" smd roundrect (at -1 -1) (size 0.5 0.5) (layers "F.Cu"))
+  (pad "2" smd roundrect (at -1 1) (size 0.5 0.5) (layers "F.Cu"))
+  (pad "3" smd roundrect (at 1 1) (size 0.5 0.5) (layers "F.Cu"))
+  (pad "4" smd roundrect (at 1 -1) (size 0.5 0.5) (layers "F.Cu"))
+  (pad "5" smd rect (at 0 0) (size 1 1) (layers "F.Cu"))
+  (pad "5" smd rect (at 0 0) (size 0.8 0.8) (layers "F.Paste"))
+  (pad "" np_thru_hole circle (at 0 2) (size 0.5 0.5) (layers "*.Cu"))
+)
+"#;
+        let info = parse_kicad_mod(mod_content).expect("parse_kicad_mod must succeed");
+        assert_eq!(info.name, "QFN-4-1EP");
+        assert_eq!(info.pad_count, 5);
+        assert_eq!(info.pads, vec!["1", "2", "3", "4", "5"]);
+    }
 }
