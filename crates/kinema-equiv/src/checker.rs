@@ -1,10 +1,19 @@
-use kinema_lint::codes;
 use kinema_elab::ir::*;
 use kinema_kicad::pcb_parser::*;
+use kinema_lint::codes;
 use kinema_lint::diagnostic::*;
+use kinema_syntax::project::RulesSection;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 pub fn check_equivalence(ir: &FlatNetlistIR, board: &PcbBoard) -> LintReport {
+    check_equivalence_with_rules(ir, board, None)
+}
+
+pub fn check_equivalence_with_rules(
+    ir: &FlatNetlistIR,
+    board: &PcbBoard,
+    rules_section: Option<&RulesSection>,
+) -> LintReport {
     let mut diags = Vec::new();
 
     // Map PCB footprints by UUID / tstamp and by ref
@@ -483,6 +492,15 @@ pub fn check_equivalence(ir: &FlatNetlistIR, board: &PcbBoard) -> LintReport {
             }
         }
     }
+
+    crate::physical::check_physical_constraints(
+        ir,
+        board,
+        &comp_to_pcb,
+        &pcb_pad_to_net,
+        rules_section,
+        &mut diags,
+    );
 
     LintReport::from_diagnostics(diags)
 }

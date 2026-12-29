@@ -101,7 +101,7 @@ impl Elaborator {
         let mut join_nodes = Vec::new();
         let mut raw_connections: Vec<(String, ComponentPad)> = Vec::new(); // (net_name, pad)
         let mut net_attrs: HashMap<String, NetAttrTuple> = HashMap::new(); // width, current, netclass, diffpair
-        let mut hub_wires: HashSet<String> = HashSet::new();
+        let mut hub_wires: HashMap<String, Option<String>> = HashMap::new();
 
         let project_ns = Uuid::new_v5(&Uuid::NAMESPACE_OID, top_name.as_bytes());
 
@@ -212,9 +212,11 @@ impl Elaborator {
         }
         flat_nets.sort_by(|a, b| a.name.cmp(&b.name));
 
-        // Extract Nearby Groups
+        // Extract Nearby Groups (deterministic sorted order)
         let mut nearby_groups = Vec::new();
-        for hub in &hub_wires {
+        let mut sorted_hubs: Vec<(&String, &Option<String>)> = hub_wires.iter().collect();
+        sorted_hubs.sort_by(|a, b| a.0.cmp(b.0));
+        for (hub, max_distance) in sorted_hubs {
             let mut members = Vec::new();
             let mut pads = Vec::new();
 
@@ -224,6 +226,7 @@ impl Elaborator {
                     members.push(join.child_wire.clone());
                 }
             }
+            members.sort();
 
             // Collect pads attached to members
             for (wire, pad) in &raw_connections {
@@ -235,10 +238,61 @@ impl Elaborator {
             nearby_groups.push(NearbyGroup {
                 hub_wire: hub.clone(),
                 hub_path: top_name.clone(),
+                max_distance: max_distance.clone(),
                 members,
                 pads,
             });
         }
+
+        // Extract resolved differential pairs (deterministic sorted order)
+        let mut diffpair_groups: std::collections::BTreeMap<(String, String), Vec<String>> =
+            std::collections::BTreeMap::new();
+        let mut bare_name_scopes: HashMap<String, HashSet<String>> = HashMap::new();
+        for net in &flat_nets {
+            if let Some(dp_name) = &net.diffpair {
+                let scope = net
+                    .name
+                    .rsplit_once('.')
+                    .map(|(prefix, _)| prefix.to_string())
+                    .unwrap_or_default();
+                bare_name_scopes
+                    .entry(dp_name.clone())
+                    .or_default()
+                    .insert(scope.clone());
+                diffpair_groups
+                    .entry((scope, dp_name.clone()))
+                    .or_default()
+                    .push(net.name.clone());
+            }
+        }
+        let mut diffpairs = Vec::new();
+        for ((scope, dp_name), net_names) in diffpair_groups {
+            let mut pos_net = None;
+            let mut neg_net = None;
+            for n in &net_names {
+                if n.ends_with("_P") || n.ends_with('+') {
+                    pos_net = Some(n.clone());
+                } else if n.ends_with("_N") || n.ends_with('-') {
+                    neg_net = Some(n.clone());
+                }
+            }
+            if let (Some(positive_net), Some(negative_net)) = (pos_net, neg_net) {
+                let unique_scope = bare_name_scopes
+                    .get(&dp_name)
+                    .is_some_and(|scopes| scopes.len() <= 1);
+                let resolved_name = if scope.is_empty() || unique_scope {
+                    dp_name
+                } else {
+                    format!("{}.{}", scope, dp_name)
+                };
+                diffpairs.push(DiffPair {
+                    name: resolved_name,
+                    positive_net,
+                    negative_net,
+                });
+            }
+        }
+        diffpairs.sort_by(|a, b| a.name.cmp(&b.name));
 
         let ir = FlatNetlistIR {
             top_module: top_name,
@@ -246,6 +300,7 @@ impl Elaborator {
             nets: flat_nets,
             nearby_groups,
             join_nodes,
+            diffpairs,
         };
         ir.validate()?;
         Ok(ir)
@@ -263,7 +318,7 @@ impl Elaborator {
         join_nodes: &mut Vec<JoinNode>,
         raw_connections: &mut Vec<(String, ComponentPad)>,
         net_attrs: &mut HashMap<String, NetAttrTuple>,
-        hub_wires: &mut HashSet<String>,
+        hub_wires: &mut HashMap<String, Option<String>>,
         ancestor_stack: &mut Vec<String>,
     ) -> Result<(), ElabError> {
         let resolve_ref_bits = |r: &RefExpr| -> Vec<String> {
@@ -360,8 +415,9 @@ impl Elaborator {
         };
 
         // Record wire and port attributes and hubs
-        let record_attr = |qname: &str, attrs: &[Attr], hubs: &mut HashSet<String>, n_attrs: &mut HashMap<String, NetAttrTuple>| {
+        let record_attr = |qname: &str, attrs: &[Attr], hubs: &mut HashMap<String, Option<String>>, n_attrs: &mut HashMap<String, NetAttrTuple>| {
             let mut is_hub = false;
+            let mut nearby_max_dist = None;
             let mut width = None;
             let mut current = None;
             let mut netclass = None;
@@ -369,7 +425,10 @@ impl Elaborator {
 
             for attr in attrs {
                 match attr.key.as_str() {
-                    "nearby" => is_hub = true,
+                    "nearby" => {
+                        is_hub = true;
+                        nearby_max_dist = attr.value.clone().filter(|v| !v.is_empty());
+                    }
                     "width" => width = attr.value.clone(),
                     "current" => current = attr.value.clone(),
                     "netclass" => netclass = attr.value.clone(),
@@ -379,7 +438,7 @@ impl Elaborator {
             }
 
             if is_hub {
-                hubs.insert(qname.to_string());
+                hubs.insert(qname.to_string(), nearby_max_dist);
             }
             if width.is_some() || current.is_some() || netclass.is_some() || diffpair.is_some() {
                 n_attrs.insert(qname.to_string(), (width, current, netclass, diffpair));
@@ -578,6 +637,7 @@ impl Elaborator {
                     for port in &target_mod.ports {
                         let mut pad_spec = None;
                         let mut etype = "passive".to_string();
+                        let mut decouple_required = false;
 
                         for attr in &port.attrs {
                             if attr.key == "pad" {
@@ -586,6 +646,8 @@ impl Elaborator {
                                 if let Some(v) = &attr.value {
                                     etype = v.clone();
                                 }
+                            } else if attr.key == "decouple" && attr.value.as_deref() == Some("required") {
+                                decouple_required = true;
                             }
                         }
 
@@ -604,6 +666,7 @@ impl Elaborator {
                                     pad_number: pad_trimmed.to_string(),
                                     port_name: port.name.clone(),
                                     etype: etype.clone(),
+                                    decouple_required,
                                 };
 
                                 component_pads.push(pad.clone());

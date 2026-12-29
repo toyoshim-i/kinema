@@ -339,6 +339,7 @@ endmodule
                     pad_number: "1".into(),
                     port_name: "P".into(),
                     etype: "passive".into(),
+                    decouple_required: false,
                 }],
                 width: None,
                 current: None,
@@ -347,6 +348,7 @@ endmodule
             }],
             nearby_groups: vec![],
             join_nodes: vec![],
+            diffpairs: vec![],
         };
         let err = ir.validate().expect_err("dangling pad must fail validation");
         assert!(matches!(err, ElabError::DanglingPad(..)));
@@ -360,6 +362,7 @@ endmodule
             pad_number: "1".into(),
             port_name: "A".into(),
             etype: "passive".into(),
+            decouple_required: false,
         };
         let ir = FlatNetlistIR {
             top_module: "Top".into(),
@@ -397,6 +400,7 @@ endmodule
             ],
             nearby_groups: vec![],
             join_nodes: vec![],
+            diffpairs: vec![],
         };
         let err = ir.validate().expect_err("pad mapped to multiple nets must fail");
         assert!(matches!(err, ElabError::PadMultiNet(..)));
@@ -439,6 +443,7 @@ endmodule
             nets: vec![],
             nearby_groups: vec![],
             join_nodes: vec![],
+            diffpairs: vec![],
         };
         let err = ir.validate().expect_err("duplicate refdes must fail");
         assert!(matches!(err, ElabError::DuplicateRef(..)));
@@ -459,6 +464,7 @@ endmodule
             }],
             nearby_groups: vec![],
             join_nodes: vec![],
+            diffpairs: vec![],
         };
         let err = ir.validate().expect_err("invalid width constraint must fail");
         assert!(matches!(err, ElabError::InvalidConstraint(..)));

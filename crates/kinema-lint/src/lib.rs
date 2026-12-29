@@ -813,4 +813,132 @@ endmodule
             unknown
         );
     }
+
+    #[test]
+    fn test_nearby_distance_unit_validation() {
+        let valid_code = r#"
+(* prefix = "U", footprint = "SOIC-8" *)
+module IC (
+    (* pad = "1", etype = "power_in", decouple = "required" *) inout VCC,
+    (* pad = "2", etype = "power_in" *) inout GND
+);
+endmodule
+(* prefix = "C", footprint = "C_0603" *)
+module CAP (
+    (* pad = "1", etype = "passive" *) inout A,
+    (* pad = "2", etype = "passive" *) inout B
+);
+endmodule
+module top ();
+    wire vcc;
+    wire gnd;
+    (* nearby = "3mm" *)
+    wire vcc_u1;
+    wire U1_VCC;
+    wire C1_A;
+    join j_vcc_u1 (.P(vcc), .C(vcc_u1));
+    join j_U1_VCC (.P(vcc_u1), .C(U1_VCC));
+    join j_C1_A (.P(vcc_u1), .C(C1_A));
+    IC U1 (.VCC(U1_VCC), .GND(gnd));
+    CAP C1 (.A(C1_A), .B(gnd));
+endmodule
+"#;
+        let ast = parse("valid_nearby.v", valid_code).unwrap();
+        let report = lint_source_files(&[ast]);
+        assert!(
+            !report.diagnostics.iter().any(|d| d.code == "unit-invalid" || d.code == "unknown-attr"),
+            "valid (* nearby = \"3mm\" *) must pass lint: {:?}",
+            report.diagnostics
+        );
+
+        let bad_unit = valid_code.replace("nearby = \"3mm\"", "nearby = \"3\"");
+        let ast_bad = parse("bad_nearby.v", &bad_unit).unwrap();
+        let report_bad = lint_source_files(&[ast_bad]);
+        assert!(
+            report_bad.diagnostics.iter().any(|d| d.code == "unit-invalid"),
+            "unitless nearby distance must emit unit-invalid: {:?}",
+            report_bad.diagnostics
+        );
+
+        let neg_unit = valid_code.replace("nearby = \"3mm\"", "nearby = \"-1mm\"");
+        let ast_neg = parse("neg_nearby.v", &neg_unit).unwrap();
+        let report_neg = lint_source_files(&[ast_neg]);
+        assert!(
+            report_neg.diagnostics.iter().any(|d| d.code == "unit-invalid"),
+            "non-positive nearby distance must emit unit-invalid: {:?}",
+            report_neg.diagnostics
+        );
+    }
+
+    #[test]
+    fn test_diffpair_polarity_reversed_on_ports_and_series_resistors() {
+        let base_defs = r#"
+(* prefix = "J", footprint = "USB_C" *)
+module USB_CONN (
+    (* pad = "1", etype = "bidirectional" *) inout DP,
+    (* pad = "2", etype = "bidirectional" *) inout DN
+);
+endmodule
+(* prefix = "U", footprint = "MCU_QFN" *)
+module MCU_IC (
+    (* pad = "1", etype = "bidirectional" *) inout USB_DP,
+    (* pad = "2", etype = "bidirectional" *) inout USB_DN
+);
+endmodule
+(* prefix = "R", footprint = "R_0402" *)
+module RES (
+    (* pad = "1", etype = "passive" *) inout A,
+    (* pad = "2", etype = "passive" *) inout B
+);
+endmodule
+"#;
+        // 1. Passing USB with 27R series resistors
+        let ok_code = format!(
+            "{base_defs}
+module top ();
+    (* diffpair = \"USB_CON\" *)
+    wire USB_CON_P;
+    (* diffpair = \"USB_CON\" *)
+    wire USB_CON_N;
+    (* diffpair = \"USB_MCU\" *)
+    wire USB_MCU_P;
+    (* diffpair = \"USB_MCU\" *)
+    wire USB_MCU_N;
+    USB_CONN J1 (.DP(USB_CON_P), .DN(USB_CON_N));
+    RES R1 (.A(USB_CON_P), .B(USB_MCU_P));
+    RES R2 (.A(USB_CON_N), .B(USB_MCU_N));
+    MCU_IC U1 (.USB_DP(USB_MCU_P), .USB_DN(USB_MCU_N));
+endmodule
+"
+        );
+        let rep_ok = lint_source_files(&[parse("ok.v", &ok_code).unwrap()]);
+        assert!(
+            !rep_ok.diagnostics.iter().any(|d| d.code == "diffpair-mismatch"),
+            "valid USB diffpair must not trigger diffpair-mismatch: {:?}",
+            rep_ok.diagnostics
+        );
+
+        // 2. Reversed polarity at MCU port
+        let bad_port_code = ok_code.replace(
+            "MCU_IC U1 (.USB_DP(USB_MCU_P), .USB_DN(USB_MCU_N));",
+            "MCU_IC U1 (.USB_DP(USB_MCU_N), .USB_DN(USB_MCU_P));",
+        );
+        let rep_port = lint_source_files(&[parse("bad_port.v", &bad_port_code).unwrap()]);
+        assert!(
+            rep_port.diagnostics.iter().any(|d| d.code == "diffpair-mismatch" && d.message.contains("polarity reversed")),
+            "swapped MCU USB_DP/USB_DN must trigger diffpair-mismatch: {:?}",
+            rep_port.diagnostics
+        );
+
+        // 3. Crossed polarity across series resistors
+        let bad_series_code = ok_code
+            .replace("RES R1 (.A(USB_CON_P), .B(USB_MCU_P));", "RES R1 (.A(USB_CON_P), .B(USB_MCU_N));")
+            .replace("RES R2 (.A(USB_CON_N), .B(USB_MCU_N));", "RES R2 (.A(USB_CON_N), .B(USB_MCU_P));");
+        let rep_series = lint_source_files(&[parse("bad_series.v", &bad_series_code).unwrap()]);
+        assert!(
+            rep_series.diagnostics.iter().any(|d| d.code == "diffpair-mismatch" && d.message.contains("opposite differential polarities")),
+            "crossed series resistor between USB_CON and USB_MCU must trigger diffpair-mismatch: {:?}",
+            rep_series.diagnostics
+        );
+    }
 }

@@ -216,7 +216,7 @@ Attribute keys belong to a fixed set. Unknown keys are treated as lint errors. A
 | `id` | Instance | String | Persistent component identity key across refdes renames. |
 | `ref` | Instance | `"U1"`, `"R3"`, etc. | Explicit override for reference designator. |
 | `dnp` | Instance | No value (flag) | Do Not Populate. Marked in BOM and KiCad footprint properties. |
-| `nearby` | Wire (hub only) | No value (flag) | Placement hint: pins joined to this hub should be placed nearby. |
+| `nearby` | Wire (hub only) | No value (flag) or distance (`"3mm"`, `"100mil"`) | Placement hint: pins joined to this hub should be placed nearby. Optional distance enforces planar pad-centre separation during board verification (`nearby-distance`). |
 | `width` | Wire, port | Dimension (`"0.5mm"`, `"10mil"`) | Minimum track width constraint. Verified via KiCad DRC custom rules. |
 | `current` | Wire, port | Current (`"1.5A"`, `"500mA"`) | Current capacity hint for AI layout planning. |
 | `netclass` | Wire, port | String | Netclass name. Mapped to KiCad `.kicad_pro` netclasses. |
@@ -342,7 +342,7 @@ Verifies that the `.kicad_pcb` layout's pad-to-net assignments and pad equivalen
 - Falls back to reference designator matching with a warning if timestamp is missing.
 - Board-only components (mounting holes, fiducials, logos) marked with `board_only` are excluded.
 
-### 8.3 Equivalence Diagnostics
+### 8.3 Equivalence & Physical Constraint Diagnostics
 - `component-missing`: Component in Netlist IR not found on board.
 - `component-extra`: Component on board not present in Netlist IR.
 - `footprint-mismatch`: Footprint identifier differs.
@@ -352,13 +352,22 @@ Verifies that the `.kicad_pcb` layout's pad-to-net assignments and pad equivalen
 - `net-extra`: Net present on board with connected pads but not defined in Netlist IR.
 - `net-partition-mismatch`: The partition of pads into net equivalence classes differs between IR and board (short circuits or open circuits). Reports exact missing and extra pads.
 - `net-name-mismatch`: Partition matches, but net name differs.
+- `nearby-distance`: Planar pad-centre distance between paired pads on a bounded `(* nearby = "<dist>" *)` hub exceeds the configured limit.
+- `length-exceeded`: Routed copper + via barrel length of a net violates a `[rules.length.<name>]` bound.
+- `skew-exceeded`: Routed length spread (`max - min`) of a matched group violates a `[rules.skew.<name>]` bound.
+- `diffpair-mismatch`: Differential pair polarity is reversed (at complementary IC ports, across 2-pin series components, or on PCB pads), or routed track width, same-layer edge-to-edge gap, or intra-pair skew violates an opt-in `[rules.diffpair.<name>]` rule.
+- `rule-config-invalid`: A `[rules.length.*]`, `[rules.skew.*]`, or `[rules.diffpair.*]` rule in `kinema.toml` has invalid units, missing members, or an unmatched selector.
 
 > [!NOTE]
-> Equivalence diagnostics omit the `location` field since they compare physical board layout with netlist IR.
-> The following advanced equivalence checks are deferred to future milestones:
+> Equivalence and physical board diagnostics omit the `location` field since they compare physical board layout with netlist IR.
+> Differential pair verification follows a clear three-layer boundary:
+> 1. `(* diffpair = "..." *)` in `.v` checks 2-wire `_P`/`_N` membership (`diffpair-invalid`) and endpoint/board polarity consistency (`diffpair-mismatch`).
+> 2. `[netclass.<Name>]` `diff_pair_width` / `diff_pair_gap` exports default routing dimensions to `.kicad_pro` without enforcing hard DRC failure on its own.
+> 3. `[rules.diffpair.<name>]` in `kinema.toml` opts into enforceable width, gap, and intra-pair skew limits (both emitted to `.kicad_dru` and checked directly on routed PCB copper).
+>
+> The following advanced equivalence checks remain deferred:
 > - `netclass-mismatch`: Board-level netclass assignment verification against IR `netclass` attribute.
-> - `rule-mismatch`: Board trace width / clearance verification against IR design rule attributes.
-> - `diffpair-mismatch`: Differential pair routing and polarity verification.
+> - `rule-mismatch`: Generic board trace width / clearance verification against IR design rule attributes outside explicit `[rules.*]` constraints.
 
 
 ---
@@ -398,6 +407,6 @@ Verifies that the `.kicad_pcb` layout's pad-to-net assignments and pad equivalen
 | `check` | `kinema check [--stage <STAGE>] [--strict] [--json] [--deny-warnings] [FILES]...` | Runs verification pipeline (`parse`, `fmt`, `lint`, `equiv`, `drc`). |
 | `ir` | `kinema ir [--json] [FILES]...` | Elaborates and outputs flat Netlist IR with nearby groups and join trees. |
 | `netlist` | `kinema netlist [-o <OUT>] [FILES]...` | Generates KiCad S-expression netlist (`.net`). |
-| `rules` | `kinema rules` | Generates `.kicad_pro` netclasses and `.kicad_dru` custom rules from width constraints. |
+| `rules` | `kinema rules` | Generates `.kicad_pro` netclasses and `.kicad_dru` custom rules (width, length, skew, diffpair). |
 | `graph` | `kinema graph [FILES]...` | Generates Yosys-compatible JSON for schematic rendering with `netlistsvg`. |
 | `gen-leaf` | `kinema gen-leaf <NAME> [-p <PREFIX>] [-f <FOOTPRINT>]` | Drafts a new leaf module template. |

@@ -1,7 +1,7 @@
 ---
 id: principles
 title: Core Design Principles & Operating Guidelines
-aliases: [agent, guardrails, guidelines, rules]
+aliases: [agent, guardrails, guidelines]
 summary: Ground truth commitments, verification sign-off, and review checkpoints.
 category: guide
 ---

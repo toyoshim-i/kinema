@@ -3,7 +3,7 @@ use super::common::{
 };
 use super::CommandResult;
 use kinema_elab::elaborate_sources;
-use kinema_kicad::{generate_kicad_dru, merge_kicad_pro_with_config};
+use kinema_kicad::{generate_kicad_dru_with_rules, merge_kicad_pro_with_config};
 use kinema_lint::diagnostic::LintReport;
 use kinema_syntax::project::ProjectConfig;
 use std::fs;
@@ -83,7 +83,20 @@ pub fn run_rules(
                     ));
                 }
             };
-            let dru_content = generate_kicad_dru(&ir);
+            let dru_content = match generate_kicad_dru_with_rules(&ir, config.rules.as_ref()) {
+                Ok(c) => c,
+                Err(errs) => {
+                    let msg = errs
+                        .into_iter()
+                        .map(|e| format!("  - {}", e))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    return CommandResult::error(format!(
+                        "Invalid rule definitions in kinema.toml:\n{}\n",
+                        msg
+                    ));
+                }
+            };
 
             if let Err(e) = fs::write(&pro_target, pro_content) {
                 return CommandResult::error(format!(

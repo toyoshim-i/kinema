@@ -422,6 +422,8 @@ fn check_module(
     }
 
     // 28. diffpair-invalid
+    // Also map each valid diffpair wire -> (pair_name, is_positive)
+    let mut diffpair_wire_polarity: HashMap<String, (String, bool)> = HashMap::new();
     for (dp_name, wires) in &diffpair_map {
         let is_valid_pair = wires.len() == 2 && {
             let (w1, w2) = (&wires[0], &wires[1]);
@@ -451,6 +453,11 @@ fn check_module(
                 fix: Some("Ensure differential pair names end with _P / _N or + / - pairs".into()),
                 message: format!("Differential pair '{}' does not form a valid 2-wire pair", dp_name),
             });
+        } else {
+            for w in wires {
+                let is_pos = w.ends_with("_P") || w.ends_with('+');
+                diffpair_wire_polarity.insert(w.clone(), (dp_name.clone(), is_pos));
+            }
         }
     }
 
@@ -866,6 +873,18 @@ fn check_module(
                         });
                     }
                 }
+            }
+
+            // Check differential pair polarity consistency at instance endpoints
+            if !diffpair_wire_polarity.is_empty() {
+                check_instance_diffpair_polarity(
+                    module,
+                    inst,
+                    target_mod,
+                    &diffpair_wire_polarity,
+                    &resolve_canonical,
+                    diags,
+                );
             }
 
             // 3. missing-port
@@ -1561,10 +1580,16 @@ fn check_attr_target(attr: &Attr, target_kind: &str, is_leaf: bool, diags: &mut 
 }
 
 fn check_unit(attr: &Attr, diags: &mut Vec<Diagnostic>) {
-    if attr.key == "width" {
+    if attr.key == "width" || attr.key == "nearby" {
         if let Some(val) = &attr.value {
-            let valid = (val.ends_with("mm") && val[..val.len() - 2].parse::<f64>().is_ok())
-                || (val.ends_with("mil") && val[..val.len() - 3].parse::<f64>().is_ok());
+            let valid = (val.ends_with("mm")
+                && val[..val.len() - 2]
+                    .parse::<f64>()
+                    .is_ok_and(|v| v.is_finite() && v > 0.0))
+                || (val.ends_with("mil")
+                    && val[..val.len() - 3]
+                        .parse::<f64>()
+                        .is_ok_and(|v| v.is_finite() && v > 0.0));
             if !valid {
                 diags.push(Diagnostic {
                     stage: "lint".into(),
@@ -1580,9 +1605,13 @@ fn check_unit(attr: &Attr, diags: &mut Vec<Diagnostic>) {
                         pad: None,
                     },
                     related: vec![],
-                    expected: Some(serde_json::json!("'mm' or 'mil'")),
+                    expected: Some(serde_json::json!("positive length with 'mm' or 'mil'")),
                     actual: Some(serde_json::json!(val)),
-                    fix: Some("Specify unit (mm or mil, e.g. \"0.5mm\")".into()),
+                    fix: Some(if attr.key == "nearby" {
+                        "Specify positive distance with unit (mm or mil, e.g. \"3mm\")".into()
+                    } else {
+                        "Specify unit (mm or mil, e.g. \"0.5mm\")".into()
+                    }),
                     message: format!("Length '{}' is missing unit or has invalid unit", val),
                 });
             }
@@ -1612,6 +1641,153 @@ fn check_unit(attr: &Attr, diags: &mut Vec<Diagnostic>) {
                     message: format!("Current '{}' is missing unit or has invalid unit", val),
                 });
             }
+        }
+    }
+}
+
+/// Infer explicit differential polarity from a port name only if its complementary port
+/// exists on the same module (e.g., DP/DN, USB_DP/USB_DN, D_P/D_N, TX_P/TX_N, D+/D-).
+fn infer_port_polarity(port_name: &str, all_ports: &HashSet<&str>) -> Option<bool> {
+    let pairs: &[(&str, &str)] = &[
+        ("_P", "_N"),
+        ("_p", "_n"),
+        ("_DP", "_DN"),
+        ("_dp", "_dn"),
+        ("_PLUS", "_MINUS"),
+        ("+", "-"),
+    ];
+    for &(pos_sfx, neg_sfx) in pairs {
+        if let Some(stem) = port_name.strip_suffix(pos_sfx) {
+            let counterpart = format!("{}{}", stem, neg_sfx);
+            if all_ports.contains(counterpart.as_str()) {
+                return Some(true);
+            }
+        }
+        if let Some(stem) = port_name.strip_suffix(neg_sfx) {
+            let counterpart = format!("{}{}", stem, pos_sfx);
+            if all_ports.contains(counterpart.as_str()) {
+                return Some(false);
+            }
+        }
+    }
+    match port_name {
+        "DP" if all_ports.contains("DN") => Some(true),
+        "DN" if all_ports.contains("DP") => Some(false),
+        "DPLUS" if all_ports.contains("DMINUS") => Some(true),
+        "DMINUS" if all_ports.contains("DPLUS") => Some(false),
+        _ => None,
+    }
+}
+
+fn check_instance_diffpair_polarity<F>(
+    module: &ModuleDef,
+    inst: &Instance,
+    target_mod: &ModuleDef,
+    diffpair_wire_polarity: &HashMap<String, (String, bool)>,
+    resolve_canonical: &F,
+    diags: &mut Vec<Diagnostic>,
+) where
+    F: Fn(String) -> String,
+{
+    let target_ports: HashSet<&str> = target_mod.ports.iter().map(|p| p.name.as_str()).collect();
+    let mut passive_bridged: Vec<(String, String, bool, &PortConnection)> = Vec::new();
+
+    for conn in &inst.connections {
+        let Some(Expr::Ref(r)) = &conn.expr else {
+            continue;
+        };
+        let wire_name = resolve_canonical(r.ident.clone());
+        let Some((pair_name, wire_is_pos)) = diffpair_wire_polarity
+            .get(&r.ident)
+            .or_else(|| diffpair_wire_polarity.get(&wire_name))
+        else {
+            continue;
+        };
+
+        // 1. Check explicit port polarity mismatch when target module has complementary P/N ports
+        if let Some(port_is_pos) = infer_port_polarity(&conn.port_name, &target_ports) {
+            if *wire_is_pos != port_is_pos {
+                let expected_pol = if port_is_pos { "positive (_P)" } else { "negative (_N)" };
+                let actual_pol = if *wire_is_pos { "positive (_P)" } else { "negative (_N)" };
+                diags.push(Diagnostic {
+                    stage: "lint".into(),
+                    code: codes::DIFFPAIR_MISMATCH.into(),
+                    severity: "error".into(),
+                    location: Some(conn.span.to_location()),
+                    subject: Subject {
+                        kind: "pin".into(),
+                        name: Some(format!("{}.{}", inst.instance_name, conn.port_name)),
+                        path: Some(format!("{}.{}.{}", module.name, inst.instance_name, conn.port_name)),
+                        id: None,
+                        ref_des: None,
+                        pad: None,
+                    },
+                    related: vec![Related {
+                        role: "diffpair".into(),
+                        name: Some(pair_name.clone()),
+                        location: Some(inst.span.to_location()),
+                    }],
+                    expected: Some(serde_json::json!({ "pair": pair_name, "polarity": expected_pol })),
+                    actual: Some(serde_json::json!({ "wire": r.ident, "polarity": actual_pol })),
+                    fix: Some(format!(
+                        "Connect the {} member of differential pair '{}' to {}.{}",
+                        expected_pol, pair_name, inst.instance_name, conn.port_name
+                    )),
+                    message: format!(
+                        "Differential pair '{}' polarity reversed at {}.{}: {} wire '{}' connected to {} port '{}'",
+                        pair_name, inst.instance_name, conn.port_name, actual_pol, r.ident, expected_pol, conn.port_name
+                    ),
+                });
+            }
+        }
+
+        // Track 2-pin passive bridges (e.g. series resistors between USB_CON and USB_MCU)
+        if target_mod.items.is_empty() && target_mod.ports.len() == 2 {
+            passive_bridged.push((pair_name.clone(), r.ident.clone(), *wire_is_pos, conn));
+        }
+    }
+
+    // 2. Check 2-pin passive series component bridging opposite polarities of two differential pairs
+    if passive_bridged.len() == 2 {
+        let (ref p0, ref w0, pos0, conn0) = passive_bridged[0];
+        let (ref p1, ref w1, pos1, conn1) = passive_bridged[1];
+        if p0 != p1 && pos0 != pos1 {
+            diags.push(Diagnostic {
+                stage: "lint".into(),
+                code: codes::DIFFPAIR_MISMATCH.into(),
+                severity: "error".into(),
+                location: Some(inst.span.to_location()),
+                subject: Subject {
+                    kind: "component".into(),
+                    name: Some(inst.instance_name.clone()),
+                    path: Some(format!("{}.{}", module.name, inst.instance_name)),
+                    id: None,
+                    ref_des: None,
+                    pad: None,
+                },
+                related: vec![
+                    Related {
+                        role: "endpoint-a".into(),
+                        name: Some(format!("{} ({})", w0, p0)),
+                        location: Some(conn0.span.to_location()),
+                    },
+                    Related {
+                        role: "endpoint-b".into(),
+                        name: Some(format!("{} ({})", w1, p1)),
+                        location: Some(conn1.span.to_location()),
+                    },
+                ],
+                expected: Some(serde_json::json!("matching polarity across series component")),
+                actual: Some(serde_json::json!({ "from": w0, "to": w1 })),
+                fix: Some(format!(
+                    "Connect matching polarity nets across series component '{}' (positive-to-positive and negative-to-negative)",
+                    inst.instance_name
+                )),
+                message: format!(
+                    "Series component '{}' bridges opposite differential polarities: '{}' ({}) to '{}' ({})",
+                    inst.instance_name, w0, p0, w1, p1
+                ),
+            });
         }
     }
 }

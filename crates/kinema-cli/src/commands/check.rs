@@ -4,10 +4,10 @@ use super::common::{
 use super::CommandResult;
 use clap::ValueEnum;
 use kinema_elab::elaborate_sources;
-use kinema_equiv::check_equivalence;
+use kinema_equiv::{check_equivalence_with_rules, validate_rules_config};
 use kinema_fmt::format_str;
 use kinema_kicad::footprint::{FootprintResolver, FootprintResolverOptions};
-use kinema_kicad::parse_kicad_pcb;
+use kinema_kicad::{parse_kicad_pcb, parse_kicad_pcb_with_geometry};
 use kinema_lint::codes;
 use kinema_lint::diagnostic::{Diagnostic, LintReport, Subject};
 use kinema_lint::lint_source_files_with_resolver;
@@ -175,26 +175,32 @@ pub fn run_check(args: &CheckArgs) -> CommandResult {
         let lint_report = lint_source_files_with_resolver(&source_files, &fp_resolver);
         all_diags.extend(lint_report.diagnostics);
 
-        if let Err(e) = elaborate_sources(&source_files) {
-            all_diags.push(Diagnostic {
-                stage: "lint".into(),
-                code: codes::ELAB_ERROR.into(),
-                severity: "error".into(),
-                location: None,
-                subject: Subject {
-                    kind: "circuit".into(),
-                    name: None,
-                    path: None,
-                    id: None,
-                    ref_des: None,
-                    pad: None,
-                },
-                related: vec![],
-                expected: None,
-                actual: None,
-                fix: None,
-                message: format!("Elaboration error: {}", e),
-            });
+        match elaborate_sources(&source_files) {
+            Ok(ir) => {
+                let rule_diags = validate_rules_config(&ir, config.rules.as_ref(), "lint");
+                all_diags.extend(rule_diags);
+            }
+            Err(e) => {
+                all_diags.push(Diagnostic {
+                    stage: "lint".into(),
+                    code: codes::ELAB_ERROR.into(),
+                    severity: "error".into(),
+                    location: None,
+                    subject: Subject {
+                        kind: "circuit".into(),
+                        name: None,
+                        path: None,
+                        id: None,
+                        ref_des: None,
+                        pad: None,
+                    },
+                    related: vec![],
+                    expected: None,
+                    actual: None,
+                    fix: None,
+                    message: format!("Elaboration error: {}", e),
+                });
+            }
         }
     }
 
@@ -202,69 +208,100 @@ pub fn run_check(args: &CheckArgs) -> CommandResult {
     let should_run_equiv = args.stage == Some(Stage::Equiv)
         || (args.stage.is_none() && (board_path.is_some() || args.strict));
     if should_run_equiv {
+        let config = if Path::new("kinema.toml").exists() {
+            ProjectConfig::load_or_default("kinema.toml")
+        } else {
+            ProjectConfig::default()
+        };
+        let needs_copper_geometry = config.rules.as_ref().is_some_and(|r| {
+            !r.length.is_empty() || !r.skew.is_empty() || !r.diffpair.is_empty()
+        });
+
         if let Some(bp) = &board_path {
             if bp.exists() {
                 match fs::read_to_string(bp) {
-                    Ok(content) => match parse_kicad_pcb(&content) {
-                        Ok(board) => match elaborate_sources(&source_files) {
-                            Ok(ir) => {
-                                let equiv_report = check_equivalence(&ir, &board);
-                                all_diags.extend(equiv_report.diagnostics);
-                            }
-                            Err(e) => {
-                                if args.stage == Some(Stage::Equiv) {
-                                    all_diags.push(Diagnostic {
-                                        stage: "equiv".into(),
-                                        code: codes::ELAB_ERROR.into(),
-                                        severity: "error".into(),
-                                        location: Some(SourceLocation {
-                                            file: bp.display().to_string(),
-                                            line: 1,
-                                            col: 1,
-                                        }),
-                                        subject: Subject {
-                                            kind: "circuit".into(),
-                                            name: None,
-                                            path: None,
-                                            id: None,
-                                            ref_des: None,
-                                            pad: None,
-                                        },
-                                        related: vec![],
-                                        expected: None,
-                                        actual: None,
-                                        fix: None,
-                                        message: format!("Elaboration error: {}", e),
-                                    });
+                    Ok(content) => {
+                        let parsed_board = if needs_copper_geometry {
+                            parse_kicad_pcb_with_geometry(&content)
+                        } else {
+                            parse_kicad_pcb(&content)
+                        };
+                        match parsed_board {
+                            Ok(board) => match elaborate_sources(&source_files) {
+                                Ok(ir) => {
+                                    // Avoid duplicating rule-config-invalid if lint stage already reported them
+                                    let equiv_report = check_equivalence_with_rules(
+                                        &ir,
+                                        &board,
+                                        config.rules.as_ref(),
+                                    );
+                                    for d in equiv_report.diagnostics {
+                                        if d.code == codes::RULE_CONFIG_INVALID
+                                            && all_diags.iter().any(|existing| {
+                                                existing.code == codes::RULE_CONFIG_INVALID
+                                                    && existing.message == d.message
+                                            })
+                                        {
+                                            continue;
+                                        }
+                                        all_diags.push(d);
+                                    }
                                 }
+                                Err(e) => {
+                                    if args.stage == Some(Stage::Equiv) {
+                                        all_diags.push(Diagnostic {
+                                            stage: "equiv".into(),
+                                            code: codes::ELAB_ERROR.into(),
+                                            severity: "error".into(),
+                                            location: Some(SourceLocation {
+                                                file: bp.display().to_string(),
+                                                line: 1,
+                                                col: 1,
+                                            }),
+                                            subject: Subject {
+                                                kind: "circuit".into(),
+                                                name: None,
+                                                path: None,
+                                                id: None,
+                                                ref_des: None,
+                                                pad: None,
+                                            },
+                                            related: vec![],
+                                            expected: None,
+                                            actual: None,
+                                            fix: None,
+                                            message: format!("Elaboration error: {}", e),
+                                        });
+                                    }
+                                }
+                            },
+                            Err(e) => {
+                                all_diags.push(Diagnostic {
+                                    stage: "equiv".into(),
+                                    code: codes::PCB_PARSE_ERROR.into(),
+                                    severity: "error".into(),
+                                    location: Some(SourceLocation {
+                                        file: bp.display().to_string(),
+                                        line: 1,
+                                        col: 1,
+                                    }),
+                                    subject: Subject {
+                                        kind: "board".into(),
+                                        name: None,
+                                        path: None,
+                                        id: None,
+                                        ref_des: None,
+                                        pad: None,
+                                    },
+                                    related: vec![],
+                                    expected: None,
+                                    actual: None,
+                                    fix: None,
+                                    message: format!("PCB S-expression parse error: {}", e),
+                                });
                             }
-                        },
-                        Err(e) => {
-                            all_diags.push(Diagnostic {
-                                stage: "equiv".into(),
-                                code: codes::PCB_PARSE_ERROR.into(),
-                                severity: "error".into(),
-                                location: Some(SourceLocation {
-                                    file: bp.display().to_string(),
-                                    line: 1,
-                                    col: 1,
-                                }),
-                                subject: Subject {
-                                    kind: "board".into(),
-                                    name: None,
-                                    path: None,
-                                    id: None,
-                                    ref_des: None,
-                                    pad: None,
-                                },
-                                related: vec![],
-                                expected: None,
-                                actual: None,
-                                fix: None,
-                                message: format!("PCB S-expression parse error: {}", e),
-                            });
                         }
-                    },
+                    }
                     Err(e) => {
                         all_diags.push(Diagnostic {
                             stage: "equiv".into(),

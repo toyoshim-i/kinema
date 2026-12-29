@@ -22,6 +22,7 @@ define_diagnostic_codes! {
     DECOUPLE_MISSING => "decouple-missing",
     DECOUPLE_MULTI_PAD => "decouple-multi-pad",
     DIFFPAIR_INVALID => "diffpair-invalid",
+    DIFFPAIR_MISMATCH => "diffpair-mismatch",
     DRC_ERROR => "drc-error",
     DRC_IO_ERROR => "drc-io-error",
     DRC_JSON_ERROR => "drc-json-error",
@@ -40,9 +41,11 @@ define_diagnostic_codes! {
     JOIN_NAME => "join-name",
     KICAD_CLI_NOT_FOUND => "kicad-cli-not-found",
     LEAF_INCOMPLETE => "leaf-incomplete",
+    LENGTH_EXCEEDED => "length-exceeded",
     MISSING_PORT => "missing-port",
     NC_CONNECTED => "nc-connected",
     NC_PAD_CONNECTED => "nc-pad-connected",
+    NEARBY_DISTANCE => "nearby-distance",
     NET_EXTRA => "net-extra",
     NET_NAME_MISMATCH => "net-name-mismatch",
     NET_PARTITION_MISMATCH => "net-partition-mismatch",
@@ -58,7 +61,9 @@ define_diagnostic_codes! {
     POWER_UNCONNECTED => "power-unconnected",
     RECURSIVE_INSTANCE => "recursive-instance",
     REF_MISMATCH => "ref-mismatch",
+    RULE_CONFIG_INVALID => "rule-config-invalid",
     SINGLE_PIN_NET => "single-pin-net",
+    SKEW_EXCEEDED => "skew-exceeded",
     SYNTAX_ERROR => "syntax-error",
     TOP_MODULE => "top-module",
     UNDECLARED_NET => "undeclared-net",
@@ -93,7 +98,7 @@ mod tests {
 
     #[test]
     fn test_all_codes_unique_and_count() {
-        assert_eq!(ALL.len(), 52, "Must contain exactly 52 diagnostic codes");
+        assert_eq!(ALL.len(), 57, "Must contain exactly 57 diagnostic codes");
         let mut set = std::collections::HashSet::new();
         for &code in ALL {
             assert!(set.insert(code), "Duplicate code in ALL: {}", code);

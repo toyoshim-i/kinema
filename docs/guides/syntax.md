@@ -31,7 +31,7 @@ Kinema uses a strict structural subset of Verilog tailored specifically for prin
 | `ref` | Instance | Fixed refdes override | `(* ref = "U1" *)` |
 | `dnp` | Instance | Do Not Populate flag | `(* dnp *)` |
 | `property` | Leaf, instance | Custom footprint property | `(* property = "LCSC PN=C546649" *)` |
-| `nearby` | Hub wire | Proximity hint | `(* nearby *) wire vcc_u1;` |
+| `nearby` | Hub wire | Proximity hint or max planar pad distance | `(* nearby *)` or `(* nearby = "3mm" *)` |
 | `width` | Wire, port | Min track width constraint | `(* width = "0.5mm" *)` |
 | `current` | Wire, port | Current capacity hint | `(* current = "1.5A" *)` |
 | `netclass` | Wire, port | KiCad netclass name | `(* netclass = "Power" *)` |
@@ -60,5 +60,6 @@ R #(.value("10k")) R_TEST (.A(VCC), .B(TP1));
 
 See also:
 - [Connection Model & Decoupling](../guides/connection.md)
+- [Physical Design Rules: Length, Skew, and Differential Pairs](../guides/constraints.md)
 - [Component Identity & Refactoring](../guides/identity.md)
 - [Design Workflow](../guides/workflow.md)

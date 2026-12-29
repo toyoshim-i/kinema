@@ -8,10 +8,15 @@ pub use footprint::{
     FpLibTable,
 };
 pub use netlist::generate_kicad_netlist;
-pub use pcb_parser::{parse_kicad_pcb, PcbBoard, PcbFootprint, PcbPad, PcbParser};
+pub use pcb_parser::{
+    parse_kicad_pcb, parse_kicad_pcb_with_geometry, transform_kicad_point, PcbArc, PcbBoard,
+    PcbFootprint, PcbPad, PcbParser, PcbSegment, PcbVia,
+};
 pub use rules_gen::{
-    generate_kicad_dru, generate_kicad_pro, merge_kicad_pro, merge_kicad_pro_with_config,
-    merge_kicad_pro_with_rules,
+    generate_kicad_dru, generate_kicad_dru_with_rules, generate_kicad_pro, merge_kicad_pro,
+    merge_kicad_pro_with_config, merge_kicad_pro_with_rules, parse_strict_length_mm,
+    resolve_physical_rules, ResolvedDiffPairRule, ResolvedLengthRule, ResolvedPhysicalRules,
+    ResolvedSkewRule, RuleValidationError,
 };
 
 #[cfg(test)]
@@ -48,6 +53,7 @@ mod tests {
                             pad_number: "8".into(),
                             port_name: "VCC".into(),
                             etype: "power_in".into(),
+                            decouple_required: false,
                         },
                     ],
                 },
@@ -62,6 +68,7 @@ mod tests {
                             pad_number: "8".into(),
                             port_name: "VCC".into(),
                             etype: "power_in".into(),
+                            decouple_required: false,
                         },
                     ],
                     width: Some("0.5mm".into()),
@@ -72,6 +79,7 @@ mod tests {
             ],
             nearby_groups: vec![],
             join_nodes: vec![],
+            diffpairs: vec![],
         };
 
         let net_output = generate_kicad_netlist(&ir);
@@ -332,6 +340,7 @@ mod tests {
             ],
             nearby_groups: vec![],
             join_nodes: vec![],
+            diffpairs: vec![],
         };
 
         let existing_pro = r#"{
@@ -381,6 +390,7 @@ mod tests {
             ],
             nearby_groups: vec![],
             join_nodes: vec![],
+            diffpairs: vec![],
         };
 
         let merged_json = merge_kicad_pro(&ir, None).expect("merge pro");
@@ -494,6 +504,7 @@ mod tests {
             nets: vec![],
             nearby_groups: vec![],
             join_nodes: vec![],
+            diffpairs: vec![],
         };
 
         let existing_pro = r#"{
@@ -529,6 +540,7 @@ mod tests {
             min_via_drill: None,
             min_hole_to_hole: None,
             min_copper_edge_clearance: Some("0.35mm".into()),
+            ..Default::default()
         };
 
         let merged = merge_kicad_pro_with_rules(&ir, Some(existing_pro), Some(&rules))
@@ -560,5 +572,244 @@ mod tests {
         assert_eq!(def["via_diameter"], 0.6);
         assert_eq!(def["via_drill"], 0.3);
         assert_eq!(def["bus_width"], 12);
+    }
+
+    #[test]
+    fn test_pcb_arc_length_and_kicad_rotation_transform() {
+        // Quarter circle of radius 10 centered at (0, 0): length = 5 * pi
+        let quarter = PcbArc {
+            start_x: 10.0,
+            start_y: 0.0,
+            mid_x: 10.0 * std::f64::consts::FRAC_1_SQRT_2,
+            mid_y: 10.0 * std::f64::consts::FRAC_1_SQRT_2,
+            end_x: 0.0,
+            end_y: 10.0,
+            width: 0.2,
+            layer: "F.Cu".into(),
+            net_code: 1,
+            net_name: "N1".into(),
+        };
+        let expected_q = 5.0 * std::f64::consts::PI;
+        assert!(
+            (quarter.length() - expected_q).abs() < 1e-4,
+            "quarter arc length expected {}, got {}",
+            expected_q,
+            quarter.length()
+        );
+
+        // Collinear arc falls back cleanly to straight sum
+        let straight = PcbArc {
+            start_x: 0.0,
+            start_y: 0.0,
+            mid_x: 3.0,
+            mid_y: 0.0,
+            end_x: 10.0,
+            end_y: 0.0,
+            width: 0.2,
+            layer: "F.Cu".into(),
+            net_code: 1,
+            net_name: "N1".into(),
+        };
+        assert!((straight.length() - 10.0).abs() < 1e-6);
+
+        // KiCad rotation: local (2, 0) around (10, 20)
+        let (x0, y0) = transform_kicad_point(10.0, 20.0, 0.0, 2.0, 0.0);
+        assert!((x0 - 12.0).abs() < 1e-6 && (y0 - 20.0).abs() < 1e-6);
+        let (x90, y90) = transform_kicad_point(10.0, 20.0, 90.0, 2.0, 0.0);
+        assert!((x90 - 10.0).abs() < 1e-6 && (y90 - 18.0).abs() < 1e-6);
+        let (x180, y180) = transform_kicad_point(10.0, 20.0, 180.0, 2.0, 0.0);
+        assert!((x180 - 8.0).abs() < 1e-6 && (y180 - 20.0).abs() < 1e-6);
+        let (x270, y270) = transform_kicad_point(10.0, 20.0, 270.0, 2.0, 0.0);
+        assert!((x270 - 10.0).abs() < 1e-6 && (y270 - 22.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_resolve_physical_rules_edge_cases_and_validation() {
+        let ir = FlatNetlistIR {
+            top_module: "top".into(),
+            components: vec![],
+            nets: vec![
+                FlatNet {
+                    name: "N_A".into(),
+                    pads: vec![],
+                    width: None,
+                    current: None,
+                    netclass: Some("BUS".into()),
+                    diffpair: None,
+                },
+                FlatNet {
+                    name: "N_B".into(),
+                    pads: vec![],
+                    width: None,
+                    current: None,
+                    netclass: Some("BUS".into()),
+                    diffpair: None,
+                },
+                FlatNet {
+                    name: "N_SOLO".into(),
+                    pads: vec![],
+                    width: None,
+                    current: None,
+                    netclass: Some("SOLO".into()),
+                    diffpair: None,
+                },
+                FlatNet {
+                    name: "DP1_P".into(),
+                    pads: vec![],
+                    width: None,
+                    current: None,
+                    netclass: None,
+                    diffpair: Some("DP1".into()),
+                },
+                FlatNet {
+                    name: "DP1_N".into(),
+                    pads: vec![],
+                    width: None,
+                    current: None,
+                    netclass: None,
+                    diffpair: Some("DP1".into()),
+                },
+                FlatNet {
+                    name: "DP2_P".into(),
+                    pads: vec![],
+                    width: None,
+                    current: None,
+                    netclass: None,
+                    diffpair: Some("DP2".into()),
+                },
+                FlatNet {
+                    name: "DP2_N".into(),
+                    pads: vec![],
+                    width: None,
+                    current: None,
+                    netclass: None,
+                    diffpair: Some("DP2".into()),
+                },
+            ],
+            nearby_groups: vec![],
+            join_nodes: vec![],
+            diffpairs: vec![
+                DiffPair {
+                    name: "DP1".into(),
+                    positive_net: "DP1_P".into(),
+                    negative_net: "DP1_N".into(),
+                },
+                DiffPair {
+                    name: "DP2".into(),
+                    positive_net: "DP2_P".into(),
+                    negative_net: "DP2_N".into(),
+                },
+            ],
+        };
+
+        // 1. Valid combined length (min + max + mil), explicit nets, skew in mil, multi-pair diffpair with max_skew
+        let mut rules_ok = kinema_syntax::project::RulesSection::default();
+        rules_ok.length.insert(
+            "explicit_mil".into(),
+            kinema_syntax::project::LengthRuleConfig {
+                netclass: None,
+                nets: vec!["N_A".into(), "N_B".into()],
+                exclude: vec![],
+                min: Some("100mil".into()),
+                max: Some("500mil".into()),
+            },
+        );
+        rules_ok.skew.insert(
+            "bus_skew".into(),
+            kinema_syntax::project::SkewRuleConfig {
+                netclass: Some("BUS".into()),
+                nets: vec![],
+                exclude: vec![],
+                max: "50mil".into(),
+            },
+        );
+        rules_ok.diffpair.insert(
+            "all_dp".into(),
+            kinema_syntax::project::DiffPairRuleConfig {
+                pair: None,
+                pairs: vec!["DP1".into(), "DP2".into()],
+                min_width: Some("0.2mm".into()),
+                max_width: Some("0.3mm".into()),
+                min_gap: Some("0.15mm".into()),
+                max_gap: Some("0.25mm".into()),
+                max_skew: Some("0.5mm".into()),
+                pad_escape: Some("1.5mm".into()),
+                max_uncoupled: Some("0.5mm".into()),
+            },
+        );
+
+        let dru = generate_kicad_dru_with_rules(&ir, Some(&rules_ok)).expect("valid rules must generate dru");
+        assert!(dru.contains("(constraint length (min 100mil) (max 500mil))"));
+        assert!(dru.contains("A.NetName == 'N_A' || A.NetName == 'N_B'"));
+        assert!(dru.contains("(constraint skew (max 50mil))"));
+        assert!(dru.contains("(rule \"diffpair_all_dp_DP1\""));
+        assert!(dru.contains("(rule \"diffpair_all_dp_DP2\""));
+        assert!(dru.contains("(constraint skew (max 0.5mm))"));
+
+        // 2. Comprehensive invalid rule diagnostics
+        let mut rules_bad = kinema_syntax::project::RulesSection::default();
+        rules_bad.length.insert(
+            "min_gt_max".into(),
+            kinema_syntax::project::LengthRuleConfig {
+                netclass: Some("BUS".into()),
+                min: Some("20mm".into()),
+                max: Some("10mm".into()),
+                ..Default::default()
+            },
+        );
+        rules_bad.length.insert(
+            "empty_after_exclude".into(),
+            kinema_syntax::project::LengthRuleConfig {
+                netclass: Some("SOLO".into()),
+                exclude: vec!["N_SOLO".into()],
+                max: Some("10mm".into()),
+                ..Default::default()
+            },
+        );
+        rules_bad.length.insert(
+            "unknown_exclude".into(),
+            kinema_syntax::project::LengthRuleConfig {
+                netclass: Some("BUS".into()),
+                exclude: vec!["TYPO_NET".into()],
+                max: Some("10mm".into()),
+                ..Default::default()
+            },
+        );
+        rules_bad.skew.insert(
+            "too_few_skew".into(),
+            kinema_syntax::project::SkewRuleConfig {
+                nets: vec!["N_A".into(), "N_A".into()],
+                max: "1mm".into(),
+                ..Default::default()
+            },
+        );
+        rules_bad.diffpair.insert(
+            "bad_dp".into(),
+            kinema_syntax::project::DiffPairRuleConfig {
+                pair: Some("UNKNOWN_PAIR".into()),
+                min_width: Some("0.4mm".into()),
+                max_width: Some("0.2mm".into()),
+                min_gap: Some("0.3mm".into()),
+                max_gap: Some("0.1mm".into()),
+                ..Default::default()
+            },
+        );
+        rules_bad.diffpair.insert(
+            "empty_dp".into(),
+            kinema_syntax::project::DiffPairRuleConfig {
+                pair: Some("DP1".into()),
+                ..Default::default()
+            },
+        );
+
+        let errs = resolve_physical_rules(&ir, Some(&rules_bad)).expect_err("invalid rules must fail");
+        let joined = errs.iter().map(|e| e.to_string()).collect::<Vec<_>>().join("\n");
+        assert!(joined.contains("cannot exceed max"), "missing min>max error: {}", joined);
+        assert!(joined.contains("matched no nets after exclusions"), "missing empty-after-exclude: {}", joined);
+        assert!(joined.contains("TYPO_NET"), "missing unknown exclude: {}", joined);
+        assert!(joined.contains("at least 2 distinct nets"), "missing <2 skew nets: {}", joined);
+        assert!(joined.contains("UNKNOWN_PAIR"), "missing unknown diffpair: {}", joined);
+        assert!(joined.contains("min_width") && joined.contains("min_gap"), "missing inverted bounds: {}", joined);
+        assert!(joined.contains("must specify at least one"), "missing empty diffpair constraints: {}", joined);
     }
 }

@@ -1,7 +1,492 @@
-use kinema_elab::ir::FlatNetlistIR;
+use kinema_elab::ir::{DiffPair, FlatNetlistIR};
 use kinema_syntax::project::{NetclassConfig, RulesSection};
 use serde_json::json;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuleValidationError {
+    pub rule_kind: String, // "length", "skew", "diffpair"
+    pub rule_name: String,
+    pub message: String,
+}
+
+impl std::fmt::Display for RuleValidationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "rules.{}.{}: {}", self.rule_kind, self.rule_name, self.message)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedLengthRule {
+    pub name: String,
+    pub netclass: Option<String>,
+    pub explicit_nets: Vec<String>,
+    pub exclude_nets: Vec<String>,
+    pub selected_nets: Vec<String>,
+    pub min_str: Option<String>,
+    pub min_mm: Option<f64>,
+    pub max_str: Option<String>,
+    pub max_mm: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedSkewRule {
+    pub name: String,
+    pub selected_nets: Vec<String>,
+    pub max_str: String,
+    pub max_mm: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedDiffPairRule {
+    pub name: String,
+    pub pairs: Vec<DiffPair>,
+    pub min_width_str: Option<String>,
+    pub min_width_mm: Option<f64>,
+    pub max_width_str: Option<String>,
+    pub max_width_mm: Option<f64>,
+    pub min_gap_str: Option<String>,
+    pub min_gap_mm: Option<f64>,
+    pub max_gap_str: Option<String>,
+    pub max_gap_mm: Option<f64>,
+    pub max_skew_str: Option<String>,
+    pub max_skew_mm: Option<f64>,
+    pub pad_escape_mm: f64,
+    pub max_uncoupled_mm: f64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ResolvedPhysicalRules {
+    pub length: Vec<ResolvedLengthRule>,
+    pub skew: Vec<ResolvedSkewRule>,
+    pub diffpair: Vec<ResolvedDiffPairRule>,
+}
+
+/// Strictly parse a physical length with explicit unit (`mm` or `mil`).
+pub fn parse_strict_length_mm(s: &str, allow_zero: bool) -> Result<f64, String> {
+    let trimmed = s.trim();
+    let mm = if let Some(num) = trimmed.strip_suffix("mm") {
+        num.trim()
+            .parse::<f64>()
+            .map_err(|_| format!("Invalid length value '{}' (expected number with 'mm' or 'mil' unit)", s))?
+    } else if let Some(num) = trimmed.strip_suffix("mil") {
+        let m = num
+            .trim()
+            .parse::<f64>()
+            .map_err(|_| format!("Invalid length value '{}' (expected number with 'mm' or 'mil' unit)", s))?;
+        ((m * 0.0254) * 10000.0).round() / 10000.0
+    } else {
+        return Err(format!(
+            "Length value '{}' must include explicit unit 'mm' or 'mil'",
+            s
+        ));
+    };
+
+    if !mm.is_finite() {
+        return Err(format!("Length value '{}' must be a finite number", s));
+    }
+    if allow_zero {
+        if mm < 0.0 {
+            return Err(format!("Length value '{}' must be non-negative", s));
+        }
+    } else if mm <= 0.0 {
+        return Err(format!("Length value '{}' must be greater than zero", s));
+    }
+    Ok(mm)
+}
+
+pub fn resolve_physical_rules(
+    ir: &FlatNetlistIR,
+    rules_section: Option<&RulesSection>,
+) -> Result<ResolvedPhysicalRules, Vec<RuleValidationError>> {
+    let Some(section) = rules_section else {
+        return Ok(ResolvedPhysicalRules::default());
+    };
+
+    let all_net_names: HashSet<&str> = ir.nets.iter().map(|n| n.name.as_str()).collect();
+    let mut nets_by_class: HashMap<&str, Vec<&str>> = HashMap::new();
+    for net in &ir.nets {
+        if let Some(nc) = &net.netclass {
+            nets_by_class.entry(nc.as_str()).or_default().push(net.name.as_str());
+        }
+    }
+
+    let mut errors = Vec::new();
+    let mut resolved = ResolvedPhysicalRules::default();
+
+    // 1. Resolve [rules.length.*]
+    for (rule_name, cfg) in &section.length {
+        let mut rule_ok = true;
+
+        let min_mm = match &cfg.min {
+            Some(s) => match parse_strict_length_mm(s, false) {
+                Ok(v) => Some(v),
+                Err(e) => {
+                    errors.push(RuleValidationError {
+                        rule_kind: "length".into(),
+                        rule_name: rule_name.clone(),
+                        message: format!("invalid min: {}", e),
+                    });
+                    rule_ok = false;
+                    None
+                }
+            },
+            None => None,
+        };
+        let max_mm = match &cfg.max {
+            Some(s) => match parse_strict_length_mm(s, false) {
+                Ok(v) => Some(v),
+                Err(e) => {
+                    errors.push(RuleValidationError {
+                        rule_kind: "length".into(),
+                        rule_name: rule_name.clone(),
+                        message: format!("invalid max: {}", e),
+                    });
+                    rule_ok = false;
+                    None
+                }
+            },
+            None => None,
+        };
+
+        if cfg.min.is_none() && cfg.max.is_none() {
+            errors.push(RuleValidationError {
+                rule_kind: "length".into(),
+                rule_name: rule_name.clone(),
+                message: "must specify at least one of 'min' or 'max'".into(),
+            });
+            rule_ok = false;
+        }
+        if let (Some(lo), Some(hi)) = (min_mm, max_mm) {
+            if lo > hi {
+                errors.push(RuleValidationError {
+                    rule_kind: "length".into(),
+                    rule_name: rule_name.clone(),
+                    message: format!("min ({}mm) cannot exceed max ({}mm)", lo, hi),
+                });
+                rule_ok = false;
+            }
+        }
+
+        if cfg.netclass.is_none() && cfg.nets.is_empty() {
+            errors.push(RuleValidationError {
+                rule_kind: "length".into(),
+                rule_name: rule_name.clone(),
+                message: "selector must specify 'netclass' and/or 'nets'".into(),
+            });
+            rule_ok = false;
+        }
+
+        let mut selected = BTreeSet::new();
+        if let Some(nc) = &cfg.netclass {
+            match nets_by_class.get(nc.as_str()) {
+                Some(members) if !members.is_empty() => {
+                    for &m in members {
+                        selected.insert(m.to_string());
+                    }
+                }
+                _ => {
+                    errors.push(RuleValidationError {
+                        rule_kind: "length".into(),
+                        rule_name: rule_name.clone(),
+                        message: format!("netclass '{}' matched no nets in elaborated design", nc),
+                    });
+                    rule_ok = false;
+                }
+            }
+        }
+
+        let mut explicit_nets = BTreeSet::new();
+        for n in &cfg.nets {
+            if !all_net_names.contains(n.as_str()) {
+                errors.push(RuleValidationError {
+                    rule_kind: "length".into(),
+                    rule_name: rule_name.clone(),
+                    message: format!("selected net '{}' not found in elaborated design", n),
+                });
+                rule_ok = false;
+            } else {
+                selected.insert(n.clone());
+                explicit_nets.insert(n.clone());
+            }
+        }
+
+        let mut exclude_nets = BTreeSet::new();
+        for ex in &cfg.exclude {
+            if !all_net_names.contains(ex.as_str()) {
+                errors.push(RuleValidationError {
+                    rule_kind: "length".into(),
+                    rule_name: rule_name.clone(),
+                    message: format!("excluded net '{}' not found in elaborated design", ex),
+                });
+                rule_ok = false;
+            } else {
+                selected.remove(ex);
+                exclude_nets.insert(ex.clone());
+            }
+        }
+
+        if rule_ok && selected.is_empty() {
+            errors.push(RuleValidationError {
+                rule_kind: "length".into(),
+                rule_name: rule_name.clone(),
+                message: "selector matched no nets after exclusions".into(),
+            });
+            rule_ok = false;
+        }
+
+        if rule_ok {
+            resolved.length.push(ResolvedLengthRule {
+                name: rule_name.clone(),
+                netclass: cfg.netclass.clone(),
+                explicit_nets: explicit_nets.into_iter().collect(),
+                exclude_nets: exclude_nets.into_iter().collect(),
+                selected_nets: selected.into_iter().collect(),
+                min_str: cfg.min.as_ref().map(|s| s.trim().to_string()),
+                min_mm,
+                max_str: cfg.max.as_ref().map(|s| s.trim().to_string()),
+                max_mm,
+            });
+        }
+    }
+
+    // 2. Resolve [rules.skew.*]
+    for (rule_name, cfg) in &section.skew {
+        let mut rule_ok = true;
+
+        let max_mm = match parse_strict_length_mm(&cfg.max, false) {
+            Ok(v) => v,
+            Err(e) => {
+                errors.push(RuleValidationError {
+                    rule_kind: "skew".into(),
+                    rule_name: rule_name.clone(),
+                    message: format!("invalid max: {}", e),
+                });
+                rule_ok = false;
+                0.0
+            }
+        };
+
+        if cfg.netclass.is_none() && cfg.nets.is_empty() {
+            errors.push(RuleValidationError {
+                rule_kind: "skew".into(),
+                rule_name: rule_name.clone(),
+                message: "must specify 'nets' and/or 'netclass'".into(),
+            });
+            rule_ok = false;
+        }
+
+        let mut selected = BTreeSet::new();
+        if let Some(nc) = &cfg.netclass {
+            match nets_by_class.get(nc.as_str()) {
+                Some(members) if !members.is_empty() => {
+                    for &m in members {
+                        selected.insert(m.to_string());
+                    }
+                }
+                _ => {
+                    errors.push(RuleValidationError {
+                        rule_kind: "skew".into(),
+                        rule_name: rule_name.clone(),
+                        message: format!("netclass '{}' matched no nets in elaborated design", nc),
+                    });
+                    rule_ok = false;
+                }
+            }
+        }
+
+        for n in &cfg.nets {
+            if !all_net_names.contains(n.as_str()) {
+                errors.push(RuleValidationError {
+                    rule_kind: "skew".into(),
+                    rule_name: rule_name.clone(),
+                    message: format!("member net '{}' not found in elaborated design", n),
+                });
+                rule_ok = false;
+            } else {
+                selected.insert(n.clone());
+            }
+        }
+
+        for ex in &cfg.exclude {
+            if !all_net_names.contains(ex.as_str()) {
+                errors.push(RuleValidationError {
+                    rule_kind: "skew".into(),
+                    rule_name: rule_name.clone(),
+                    message: format!("excluded net '{}' not found in elaborated design", ex),
+                });
+                rule_ok = false;
+            } else {
+                selected.remove(ex);
+            }
+        }
+
+        if rule_ok && selected.len() < 2 {
+            errors.push(RuleValidationError {
+                rule_kind: "skew".into(),
+                rule_name: rule_name.clone(),
+                message: format!(
+                    "matched group must resolve to at least 2 distinct nets (found {})",
+                    selected.len()
+                ),
+            });
+            rule_ok = false;
+        }
+
+        if rule_ok {
+            resolved.skew.push(ResolvedSkewRule {
+                name: rule_name.clone(),
+                selected_nets: selected.into_iter().collect(),
+                max_str: cfg.max.trim().to_string(),
+                max_mm,
+            });
+        }
+    }
+
+    // 3. Resolve [rules.diffpair.*]
+    for (rule_name, cfg) in &section.diffpair {
+        let mut rule_ok = true;
+        let mut requested_pairs = Vec::new();
+        if let Some(p) = &cfg.pair {
+            requested_pairs.push(p.clone());
+        }
+        for p in &cfg.pairs {
+            if !requested_pairs.contains(p) {
+                requested_pairs.push(p.clone());
+            }
+        }
+        if requested_pairs.is_empty() {
+            errors.push(RuleValidationError {
+                rule_kind: "diffpair".into(),
+                rule_name: rule_name.clone(),
+                message: "must specify 'pair' or 'pairs'".into(),
+            });
+            rule_ok = false;
+        }
+
+        let mut resolved_pairs = Vec::new();
+        for req in &requested_pairs {
+            let exact: Vec<&DiffPair> = ir.diffpairs.iter().filter(|d| d.name == *req).collect();
+            if let Some(dp) = exact.first() {
+                resolved_pairs.push((*dp).clone());
+            } else {
+                let suffix_match: Vec<&DiffPair> = ir
+                    .diffpairs
+                    .iter()
+                    .filter(|d| d.name.ends_with(&format!(".{}", req)))
+                    .collect();
+                if suffix_match.len() == 1 {
+                    resolved_pairs.push(suffix_match[0].clone());
+                } else if suffix_match.len() > 1 {
+                    errors.push(RuleValidationError {
+                        rule_kind: "diffpair".into(),
+                        rule_name: rule_name.clone(),
+                        message: format!(
+                            "differential pair '{}' is ambiguous across hierarchical scopes; use full scoped name",
+                            req
+                        ),
+                    });
+                    rule_ok = false;
+                } else {
+                    errors.push(RuleValidationError {
+                        rule_kind: "diffpair".into(),
+                        rule_name: rule_name.clone(),
+                        message: format!(
+                            "differential pair '{}' not found in elaborated design",
+                            req
+                        ),
+                    });
+                    rule_ok = false;
+                }
+            }
+        }
+
+        let mut parse_opt = |field: &str, opt: &Option<String>, allow_zero: bool| -> Option<f64> {
+            match opt {
+                Some(s) => match parse_strict_length_mm(s, allow_zero) {
+                    Ok(v) => Some(v),
+                    Err(e) => {
+                        errors.push(RuleValidationError {
+                            rule_kind: "diffpair".into(),
+                            rule_name: rule_name.clone(),
+                            message: format!("invalid {}: {}", field, e),
+                        });
+                        rule_ok = false;
+                        None
+                    }
+                },
+                None => None,
+            }
+        };
+
+        let min_width_mm = parse_opt("min_width", &cfg.min_width, false);
+        let max_width_mm = parse_opt("max_width", &cfg.max_width, false);
+        let min_gap_mm = parse_opt("min_gap", &cfg.min_gap, false);
+        let max_gap_mm = parse_opt("max_gap", &cfg.max_gap, false);
+        let max_skew_mm = parse_opt("max_skew", &cfg.max_skew, false);
+        let pad_escape_mm = parse_opt("pad_escape", &cfg.pad_escape, true).unwrap_or(0.0);
+        let max_uncoupled_mm = parse_opt("max_uncoupled", &cfg.max_uncoupled, true).unwrap_or(0.0);
+
+        if cfg.min_width.is_none()
+            && cfg.max_width.is_none()
+            && cfg.min_gap.is_none()
+            && cfg.max_gap.is_none()
+            && cfg.max_skew.is_none()
+        {
+            errors.push(RuleValidationError {
+                rule_kind: "diffpair".into(),
+                rule_name: rule_name.clone(),
+                message: "must specify at least one of 'min_width', 'max_width', 'min_gap', 'max_gap', or 'max_skew'".into(),
+            });
+            rule_ok = false;
+        }
+        if let (Some(lo), Some(hi)) = (min_width_mm, max_width_mm) {
+            if lo > hi {
+                errors.push(RuleValidationError {
+                    rule_kind: "diffpair".into(),
+                    rule_name: rule_name.clone(),
+                    message: format!("min_width ({}mm) cannot exceed max_width ({}mm)", lo, hi),
+                });
+                rule_ok = false;
+            }
+        }
+        if let (Some(lo), Some(hi)) = (min_gap_mm, max_gap_mm) {
+            if lo > hi {
+                errors.push(RuleValidationError {
+                    rule_kind: "diffpair".into(),
+                    rule_name: rule_name.clone(),
+                    message: format!("min_gap ({}mm) cannot exceed max_gap ({}mm)", lo, hi),
+                });
+                rule_ok = false;
+            }
+        }
+
+        if rule_ok {
+            resolved.diffpair.push(ResolvedDiffPairRule {
+                name: rule_name.clone(),
+                pairs: resolved_pairs,
+                min_width_str: cfg.min_width.as_ref().map(|s| s.trim().to_string()),
+                min_width_mm,
+                max_width_str: cfg.max_width.as_ref().map(|s| s.trim().to_string()),
+                max_width_mm,
+                min_gap_str: cfg.min_gap.as_ref().map(|s| s.trim().to_string()),
+                min_gap_mm,
+                max_gap_str: cfg.max_gap.as_ref().map(|s| s.trim().to_string()),
+                max_gap_mm,
+                max_skew_str: cfg.max_skew.as_ref().map(|s| s.trim().to_string()),
+                max_skew_mm,
+                pad_escape_mm,
+                max_uncoupled_mm,
+            });
+        }
+    }
+
+    if errors.is_empty() {
+        Ok(resolved)
+    } else {
+        Err(errors)
+    }
+}
 
 #[derive(Debug, Clone, Default)]
 struct ResolvedBoardRules {
@@ -136,7 +621,63 @@ fn resolve_board_rules(section: &RulesSection) -> Result<ResolvedBoardRules, Str
     Ok(resolved)
 }
 
+fn escape_dru_single_quoted(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('\'', "\\'")
+}
+
+fn format_length_condition(rule: &ResolvedLengthRule) -> String {
+    let mut include_clauses = Vec::new();
+    if let Some(nc) = &rule.netclass {
+        include_clauses.push(format!("A.NetClass == '{}'", escape_dru_single_quoted(nc)));
+    }
+    if rule.netclass.is_none() {
+        for n in &rule.selected_nets {
+            include_clauses.push(format!("A.NetName == '{}'", escape_dru_single_quoted(n)));
+        }
+    } else {
+        for n in &rule.explicit_nets {
+            include_clauses.push(format!("A.NetName == '{}'", escape_dru_single_quoted(n)));
+        }
+    }
+
+    let include_expr = if include_clauses.len() > 1 && !rule.exclude_nets.is_empty() {
+        format!("({})", include_clauses.join(" || "))
+    } else {
+        include_clauses.join(" || ")
+    };
+
+    if rule.netclass.is_none() || rule.exclude_nets.is_empty() {
+        include_expr
+    } else {
+        let mut parts = vec![include_expr];
+        for ex in &rule.exclude_nets {
+            parts.push(format!("A.NetName != '{}'", escape_dru_single_quoted(ex)));
+        }
+        parts.join(" && ")
+    }
+}
+
+fn format_bounds(min: Option<&str>, max: Option<&str>) -> String {
+    let mut parts = Vec::new();
+    if let Some(lo) = min {
+        parts.push(format!("(min {})", lo));
+    }
+    if let Some(hi) = max {
+        parts.push(format!("(max {})", hi));
+    }
+    parts.join(" ")
+}
+
 pub fn generate_kicad_dru(ir: &FlatNetlistIR) -> String {
+    generate_kicad_dru_with_rules(ir, None).unwrap_or_default()
+}
+
+pub fn generate_kicad_dru_with_rules(
+    ir: &FlatNetlistIR,
+    rules_section: Option<&RulesSection>,
+) -> Result<String, Vec<RuleValidationError>> {
+    let resolved = resolve_physical_rules(ir, rules_section)?;
+
     let mut out = String::new();
     out.push_str("(version 1)\n\n");
 
@@ -150,7 +691,62 @@ pub fn generate_kicad_dru(ir: &FlatNetlistIR) -> String {
         }
     }
 
-    out
+    for rule in &resolved.length {
+        let cond = format_length_condition(rule);
+        let bounds = format_bounds(rule.min_str.as_deref(), rule.max_str.as_deref());
+        out.push_str(&format!("(rule \"{}\"\n", rule.name));
+        out.push_str(&format!("  (condition \"{}\")\n", cond));
+        out.push_str(&format!("  (constraint length {})\n", bounds));
+        out.push_str(")\n\n");
+    }
+
+    for rule in &resolved.skew {
+        let cond = rule
+            .selected_nets
+            .iter()
+            .map(|n| format!("A.NetName == '{}'", escape_dru_single_quoted(n)))
+            .collect::<Vec<_>>()
+            .join(" || ");
+        out.push_str(&format!("(rule \"{}\"\n", rule.name));
+        out.push_str(&format!("  (condition \"{}\")\n", cond));
+        out.push_str(&format!("  (constraint skew (max {}))\n", rule.max_str));
+        out.push_str(")\n\n");
+    }
+
+    for rule in &resolved.diffpair {
+        for dp in &rule.pairs {
+            let dru_name = if rule.pairs.len() == 1 {
+                format!("diffpair_{}", rule.name)
+            } else {
+                format!("diffpair_{}_{}", rule.name, dp.name)
+            };
+            let cond = format!(
+                "A.NetName == '{}' || A.NetName == '{}'",
+                escape_dru_single_quoted(&dp.positive_net),
+                escape_dru_single_quoted(&dp.negative_net),
+            );
+            out.push_str(&format!("(rule \"{}\"\n", dru_name));
+            out.push_str(&format!("  (condition \"{}\")\n", cond));
+            if rule.min_width_str.is_some() || rule.max_width_str.is_some() {
+                let bounds = format_bounds(
+                    rule.min_width_str.as_deref(),
+                    rule.max_width_str.as_deref(),
+                );
+                out.push_str(&format!("  (constraint track_width {})\n", bounds));
+            }
+            if rule.min_gap_str.is_some() || rule.max_gap_str.is_some() {
+                let bounds =
+                    format_bounds(rule.min_gap_str.as_deref(), rule.max_gap_str.as_deref());
+                out.push_str(&format!("  (constraint diff_pair_gap {})\n", bounds));
+            }
+            if let Some(skew) = &rule.max_skew_str {
+                out.push_str(&format!("  (constraint skew (max {}))\n", skew));
+            }
+            out.push_str(")\n\n");
+        }
+    }
+
+    Ok(out)
 }
 
 pub fn merge_kicad_pro(ir: &FlatNetlistIR, existing_json: Option<&str>) -> Result<String, String> {

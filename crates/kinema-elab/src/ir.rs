@@ -7,6 +7,8 @@ pub struct ComponentPad {
     pub pad_number: String,
     pub port_name: String,
     pub etype: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub decouple_required: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,8 +42,17 @@ pub struct FlatNet {
 pub struct NearbyGroup {
     pub hub_wire: String,
     pub hub_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_distance: Option<String>,
     pub members: Vec<String>,
     pub pads: Vec<ComponentPad>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffPair {
+    pub name: String,
+    pub positive_net: String,
+    pub negative_net: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,6 +69,8 @@ pub struct FlatNetlistIR {
     pub nets: Vec<FlatNet>,
     pub nearby_groups: Vec<NearbyGroup>,
     pub join_nodes: Vec<JoinNode>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub diffpairs: Vec<DiffPair>,
 }
 
 impl FlatNetlistIR {
@@ -165,6 +178,24 @@ impl FlatNetlistIR {
                     return Err(crate::elaborator::ElabError::InvalidConstraint(
                         net.name.clone(),
                         format!("Current constraint '{}' must be a positive number", c),
+                    ));
+                }
+            }
+        }
+
+        for group in &self.nearby_groups {
+            if let Some(d) = &group.max_distance {
+                if !(d.ends_with("mm") || d.ends_with("mil")) {
+                    return Err(crate::elaborator::ElabError::InvalidConstraint(
+                        group.hub_wire.clone(),
+                        format!("Nearby max distance '{}' must specify unit 'mm' or 'mil'", d),
+                    ));
+                }
+                let num_str = d.trim_end_matches("mm").trim_end_matches("mil");
+                if num_str.parse::<f64>().map_or(true, |v| !v.is_finite() || v <= 0.0) {
+                    return Err(crate::elaborator::ElabError::InvalidConstraint(
+                        group.hub_wire.clone(),
+                        format!("Nearby max distance '{}' must be a positive number", d),
                     ));
                 }
             }

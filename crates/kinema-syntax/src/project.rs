@@ -54,6 +54,41 @@ pub struct NetclassConfig {
 pub type DefaultNetclassConfig = NetclassConfig;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct LengthRuleConfig {
+    pub netclass: Option<String>,
+    #[serde(default)]
+    pub nets: Vec<String>,
+    #[serde(default)]
+    pub exclude: Vec<String>,
+    pub min: Option<String>,
+    pub max: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SkewRuleConfig {
+    pub netclass: Option<String>,
+    #[serde(default)]
+    pub nets: Vec<String>,
+    #[serde(default)]
+    pub exclude: Vec<String>,
+    pub max: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct DiffPairRuleConfig {
+    pub pair: Option<String>,
+    #[serde(default)]
+    pub pairs: Vec<String>,
+    pub min_width: Option<String>,
+    pub max_width: Option<String>,
+    pub min_gap: Option<String>,
+    pub max_gap: Option<String>,
+    pub max_skew: Option<String>,
+    pub pad_escape: Option<String>,
+    pub max_uncoupled: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct RulesSection {
     pub preset: Option<String>,
     #[serde(default)]
@@ -64,6 +99,12 @@ pub struct RulesSection {
     pub min_via_drill: Option<String>,
     pub min_hole_to_hole: Option<String>,
     pub min_copper_edge_clearance: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub length: BTreeMap<String, LengthRuleConfig>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub skew: BTreeMap<String, SkewRuleConfig>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub diffpair: BTreeMap<String, DiffPairRuleConfig>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
