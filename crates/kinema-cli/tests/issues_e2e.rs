@@ -1931,7 +1931,15 @@ sources = ["src/*.v"]
 libraries = []
 board = "board.kicad_pcb"
 
+[rules]
+preset = "jlcpcb-2layer"
+min_clearance = "0.12mm"
+
+[rules.default]
+clearance = "0.12mm"
+
 [netclass.USB]
+clearance = "0.12mm"
 diff_pair_width = "0.25mm"
 diff_pair_gap = "0.15mm"
 
@@ -1953,6 +1961,19 @@ max_uncoupled = "2mm"
 
     let r_out = kinema_in(&dir).args(["rules"]).output().unwrap();
     assert!(r_out.status.success(), "kinema rules failed: {}", String::from_utf8_lossy(&r_out.stderr));
+    let pro_json: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(dir.join("board.kicad_pro")).unwrap()).unwrap();
+    let classes = pro_json["net_settings"]["classes"].as_array().unwrap();
+    assert_eq!(
+        classes.iter().find(|c| c["name"] == "Default").unwrap()["clearance"],
+        serde_json::json!(0.12),
+        "Default netclass clearance must be compatible with 0.15mm fixture spacing"
+    );
+    assert_eq!(
+        classes.iter().find(|c| c["name"] == "USB").unwrap()["clearance"],
+        serde_json::json!(0.12),
+        "USB netclass clearance must be compatible with 0.15mm coupled diffpair gap"
+    );
     let dru = fs::read_to_string(dir.join("board.kicad_dru")).unwrap();
     assert!(
         dru.contains("(constraint diff_pair_gap (min 0.12mm))"),
@@ -2043,8 +2064,8 @@ max_uncoupled = "2mm"
 		(layer "F.Cu")
 		(uuid "{r2_u}")
 		(at 30 21.55 0)
-		(property "Reference" "R2" (at 0 -3 0) (layer "F.SilkS") (effects (font (size 1 1) (thickness 0.15))))
-		(property "Value" "27" (at 0 3 0) (layer "F.Fab") (effects (font (size 1 1) (thickness 0.15))))
+		(property "Reference" "R2" (at 0 3 0) (layer "F.SilkS") (effects (font (size 1 1) (thickness 0.15))))
+		(property "Value" "27" (at 0 5 0) (layer "F.Fab") (effects (font (size 1 1) (thickness 0.15))))
 		(path "/{r2_u}")
 		(pad "1" smd roundrect (at -0.8 0) (size 0.8 0.8) (layers "F.Cu" "F.Mask" "F.Paste") (roundrect_rratio 0.25) (net "USB_D_N"))
 		(pad "2" smd roundrect (at 0.8 0) (size 0.8 0.8) (layers "F.Cu" "F.Mask" "F.Paste") (roundrect_rratio 0.25) (net "OUT_N"))
@@ -2086,6 +2107,27 @@ max_uncoupled = "2mm"
             real_pass.status.success(),
             "real kicad-cli strict check must pass when pad fanout is inside pad_escape: {}",
             String::from_utf8_lossy(&real_pass.stdout)
+        );
+
+        fs::write(dir.join("board.kicad_pcb"), make_board(true)).unwrap();
+        let real_fail = kinema_in(&dir)
+            .args(["check", "--strict", "--json"])
+            .output()
+            .unwrap();
+        assert!(
+            !real_fail.status.success(),
+            "real kicad-cli strict check must fail when uncoupled outside pad_escape/max_uncoupled"
+        );
+        let real_fail_json: serde_json::Value =
+            serde_json::from_str(&String::from_utf8_lossy(&real_fail.stdout)).unwrap();
+        assert!(
+            real_fail_json["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|d| d["code"] == "diffpair-mismatch" && d["expected"]["constraint"] == "max_gap"),
+            "expected diffpair-mismatch max_gap violation with real kicad-cli: {:?}",
+            real_fail_json
         );
     }
 
