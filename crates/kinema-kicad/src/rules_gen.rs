@@ -742,6 +742,42 @@ pub fn generate_kicad_dru_with_rules(
 
     for rule in &resolved.diffpair {
         for dp in &rule.pairs {
+            let mut constraints = Vec::new();
+
+            // KiCad DRC applies track_width uniformly without pad_escape exemptions, so omit
+            // track_width from .kicad_dru when pad_escape > 0 (enforced by Kinema equiv instead).
+            if rule.pad_escape_mm == 0.0
+                && (rule.min_width_str.is_some() || rule.max_width_str.is_some())
+            {
+                let bounds = format_bounds(
+                    rule.min_width_str.as_deref(),
+                    rule.max_width_str.as_deref(),
+                );
+                constraints.push(format!("  (constraint track_width {})", bounds));
+            }
+
+            // KiCad DRC does not apply pad_escape or max_uncoupled exemptions to diff_pair_gap
+            // (max ...), so omit (max ...) from .kicad_dru when either tolerance is enabled
+            // while retaining (min ...) in .kicad_dru and enforcing max_gap in Kinema equiv.
+            let dru_min_gap = rule.min_gap_str.as_deref();
+            let dru_max_gap = if rule.pad_escape_mm > 0.0 || rule.max_uncoupled_mm > 0.0 {
+                None
+            } else {
+                rule.max_gap_str.as_deref()
+            };
+            if dru_min_gap.is_some() || dru_max_gap.is_some() {
+                let bounds = format_bounds(dru_min_gap, dru_max_gap);
+                constraints.push(format!("  (constraint diff_pair_gap {})", bounds));
+            }
+
+            if let Some(skew) = &rule.max_skew_str {
+                constraints.push(format!("  (constraint skew (max {}))", skew));
+            }
+
+            if constraints.is_empty() {
+                continue;
+            }
+
             let dru_name = if rule.pairs.len() == 1 {
                 format!("diffpair_{}", rule.name)
             } else {
@@ -754,20 +790,9 @@ pub fn generate_kicad_dru_with_rules(
             );
             out.push_str(&format!("(rule \"{}\"\n", dru_name));
             out.push_str(&format!("  (condition \"{}\")\n", cond));
-            if rule.min_width_str.is_some() || rule.max_width_str.is_some() {
-                let bounds = format_bounds(
-                    rule.min_width_str.as_deref(),
-                    rule.max_width_str.as_deref(),
-                );
-                out.push_str(&format!("  (constraint track_width {})\n", bounds));
-            }
-            if rule.min_gap_str.is_some() || rule.max_gap_str.is_some() {
-                let bounds =
-                    format_bounds(rule.min_gap_str.as_deref(), rule.max_gap_str.as_deref());
-                out.push_str(&format!("  (constraint diff_pair_gap {})\n", bounds));
-            }
-            if let Some(skew) = &rule.max_skew_str {
-                out.push_str(&format!("  (constraint skew (max {}))\n", skew));
+            for line in constraints {
+                out.push_str(&line);
+                out.push('\n');
             }
             out.push_str(")\n\n");
         }

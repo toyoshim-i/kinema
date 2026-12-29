@@ -708,6 +708,22 @@ mod tests {
                     netclass: None,
                     diffpair: Some("DP2".into()),
                 },
+                FlatNet {
+                    name: "MCU.RP_USB_D_P".into(),
+                    pads: vec![],
+                    width: None,
+                    current: None,
+                    netclass: None,
+                    diffpair: Some("RP_USB_D".into()),
+                },
+                FlatNet {
+                    name: "MCU.RP_USB_D_N".into(),
+                    pads: vec![],
+                    width: None,
+                    current: None,
+                    netclass: None,
+                    diffpair: Some("RP_USB_D".into()),
+                },
             ],
             nearby_groups: vec![],
             join_nodes: vec![],
@@ -722,10 +738,17 @@ mod tests {
                     positive_net: "DP2_P".into(),
                     negative_net: "DP2_N".into(),
                 },
+                DiffPair {
+                    name: "RP_USB_D".into(),
+                    positive_net: "MCU.RP_USB_D_P".into(),
+                    negative_net: "MCU.RP_USB_D_N".into(),
+                },
             ],
         };
 
-        // 1. Valid combined length (min + max + mil), explicit nets, skew in mil, multi-pair diffpair with max_skew
+        // 1. Valid combined length (min + max + mil), explicit nets, skew in mil,
+        //    diffpair with pad_escape/max_uncoupled (#26), strict diffpair without escapes,
+        //    and hierarchical <scope>.<pair> lookup when bare name is unique (#25).
         let mut rules_ok = kinema_syntax::project::RulesSection::default();
         rules_ok.length.insert(
             "explicit_mil".into(),
@@ -760,6 +783,34 @@ mod tests {
                 max_uncoupled: Some("0.5mm".into()),
             },
         );
+        rules_ok.diffpair.insert(
+            "scoped_strict".into(),
+            kinema_syntax::project::DiffPairRuleConfig {
+                pair: Some("MCU.RP_USB_D".into()),
+                pairs: vec![],
+                min_width: Some("0.18mm".into()),
+                max_width: Some("0.22mm".into()),
+                min_gap: Some("0.12mm".into()),
+                max_gap: Some("0.18mm".into()),
+                max_skew: None,
+                pad_escape: None,
+                max_uncoupled: None,
+            },
+        );
+        rules_ok.diffpair.insert(
+            "equiv_only_max_gap".into(),
+            kinema_syntax::project::DiffPairRuleConfig {
+                pair: Some("DP1".into()),
+                pairs: vec![],
+                min_width: None,
+                max_width: None,
+                min_gap: None,
+                max_gap: Some("0.5mm".into()),
+                max_skew: None,
+                pad_escape: Some("2mm".into()),
+                max_uncoupled: Some("2mm".into()),
+            },
+        );
 
         let dru = generate_kicad_dru_with_rules(&ir, Some(&rules_ok)).expect("valid rules must generate dru");
         assert!(dru.contains("(constraint length (min 100mil) (max 500mil))"));
@@ -768,6 +819,17 @@ mod tests {
         assert!(dru.contains("(rule \"diffpair_all_dp_DP1\""));
         assert!(dru.contains("(rule \"diffpair_all_dp_DP2\""));
         assert!(dru.contains("(constraint skew (max 0.5mm))"));
+        // With pad_escape/max_uncoupled, diffpair_all_dp emits min_gap + skew but NOT max_gap or track_width
+        assert!(dru.contains("(constraint diff_pair_gap (min 0.15mm))"));
+        assert!(!dru.contains("(max 0.25mm)"));
+        assert!(!dru.contains("(min 0.2mm) (max 0.3mm)"));
+        // Without pad_escape/max_uncoupled, scoped_strict emits full track_width + diff_pair_gap (min ...) (max ...)
+        assert!(dru.contains("(rule \"diffpair_scoped_strict\""));
+        assert!(dru.contains("A.NetName == 'MCU.RP_USB_D_P' || A.NetName == 'MCU.RP_USB_D_N'"));
+        assert!(dru.contains("(constraint track_width (min 0.18mm) (max 0.22mm))"));
+        assert!(dru.contains("(constraint diff_pair_gap (min 0.12mm) (max 0.18mm))"));
+        // Rule with only max_gap + pad_escape must not emit an empty (rule ...) block
+        assert!(!dru.contains("diffpair_equiv_only_max_gap"));
 
         // 2. Comprehensive invalid rule diagnostics
         let mut rules_bad = kinema_syntax::project::RulesSection::default();
@@ -1141,7 +1203,6 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
-
 
     #[test]
     fn test_issue24_kicad10_inline_named_sync_and_upgrade_roundtrip() {

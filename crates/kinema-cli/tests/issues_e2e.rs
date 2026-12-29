@@ -851,8 +851,10 @@ pad_escape = "2mm"
     let r_opt = kinema_in(&dir).args(["rules"]).output().unwrap();
     assert!(r_opt.status.success(), "opt-in diffpair rules failed: {}", String::from_utf8_lossy(&r_opt.stderr));
     let dru_opt = fs::read_to_string(dir.join("board.kicad_dru")).unwrap();
-    assert!(dru_opt.contains("(constraint diff_pair_gap (min 0.12mm) (max 0.18mm))"));
-    assert!(dru_opt.contains("(constraint track_width (min 0.22mm) (max 0.28mm))"));
+    // With pad_escape = "2mm", .kicad_dru emits min_gap while deferring max_gap and track_width to Kinema equiv (#26)
+    assert!(dru_opt.contains("(constraint diff_pair_gap (min 0.12mm))"));
+    assert!(!dru_opt.contains("(max 0.18mm)"));
+    assert!(!dru_opt.contains("track_width"));
     assert!(dru_opt.contains("USB_CON_P") && dru_opt.contains("USB_MCU_P"));
 
     // Extract UUIDs
@@ -1812,6 +1814,364 @@ endmodule
     assert!(series_errs
         .iter()
         .all(|d| d["message"].as_str().unwrap().contains("opposite differential polarities")));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Issue #26: `[rules.diffpair.*]` with `pad_escape` / `max_uncoupled` must not emit
+/// contradicting `diff_pair_gap (max ...)` or `track_width` to `.kicad_dru`, so
+/// `kinema check --strict` passes when pad fanout exceeds `max_gap` inside `pad_escape`
+/// and fails when an uncoupled section exceeds `max_gap` outside tolerance.
+#[test]
+fn test_issue26_diffpair_pad_escape_strict_check() {
+    let dir = make_temp_dir("issue26_pad_escape");
+    fs::create_dir_all(dir.join("src")).unwrap();
+    fs::create_dir_all(dir.join("footprints/proj.pretty")).unwrap();
+    fs::write(
+        dir.join("fp-lib-table"),
+        r#"(fp_lib_table
+  (version 7)
+  (lib (name "proj")(type "KiCad")(uri "${KIPRJMOD}/footprints/proj.pretty")(options "")(descr ""))
+)
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("footprints/proj.pretty/R_0603.kicad_mod"),
+        r#"(footprint "R_0603" (layer "F.Cu")
+  (pad "1" smd roundrect (at -0.8 0) (size 0.8 0.8) (layers "F.Cu" "F.Mask" "F.Paste"))
+  (pad "2" smd roundrect (at 0.8 0) (size 0.8 0.8) (layers "F.Cu" "F.Mask" "F.Paste"))
+)
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("footprints/proj.pretty/USB_C.kicad_mod"),
+        r#"(footprint "USB_C" (layer "F.Cu")
+  (pad "1" smd rect (at 0 0) (size 0.3 0.25) (layers "F.Cu" "F.Mask" "F.Paste"))
+  (pad "2" smd rect (at 0 0.4) (size 0.3 0.25) (layers "F.Cu" "F.Mask" "F.Paste"))
+)
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("footprints/proj.pretty/MCU_USB.kicad_mod"),
+        r#"(footprint "MCU_USB" (layer "F.Cu")
+  (pad "1" smd rect (at 0 0) (size 0.3 0.25) (layers "F.Cu" "F.Mask" "F.Paste"))
+  (pad "2" smd rect (at 0 0.4) (size 0.3 0.25) (layers "F.Cu" "F.Mask" "F.Paste"))
+)
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        dir.join("src/top.v"),
+        r#"(* footprint = "proj:R_0603", prefix = "R" *)
+module RES #(parameter value = "") (
+    (* pad = "1", etype = "passive" *) inout A,
+    (* pad = "2", etype = "passive" *) inout B
+);
+endmodule
+
+(* footprint = "proj:USB_C", prefix = "J" *)
+module USB_CONN (
+    (* pad = "1", etype = "bidirectional" *) inout DP1,
+    (* pad = "2", etype = "bidirectional" *) inout DN1
+);
+endmodule
+
+(* footprint = "proj:MCU_USB", prefix = "U" *)
+module MCU_USB (
+    (* pad = "1", etype = "bidirectional" *) inout USB_DP,
+    (* pad = "2", etype = "bidirectional" *) inout USB_DM
+);
+endmodule
+
+module top ();
+    (* diffpair = "USB_D", netclass = "USB" *)
+    wire USB_D_P;
+    (* diffpair = "USB_D", netclass = "USB" *)
+    wire USB_D_N;
+    wire OUT_P;
+    wire OUT_N;
+
+    (* id = "j1" *)
+    USB_CONN J1 (
+        .DP1(USB_D_P),
+        .DN1(USB_D_N)
+    );
+
+    (* id = "r1" *)
+    RES #(.value("27")) R1 (
+        .A(USB_D_P),
+        .B(OUT_P)
+    );
+
+    (* id = "r2" *)
+    RES #(.value("27")) R2 (
+        .A(USB_D_N),
+        .B(OUT_N)
+    );
+
+    (* id = "u1" *)
+    MCU_USB U1 (
+        .USB_DP(OUT_P),
+        .USB_DM(OUT_N)
+    );
+endmodule
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        dir.join("kinema.toml"),
+        r#"[project]
+name = "msx_usb_escape"
+sources = ["src/*.v"]
+libraries = []
+board = "board.kicad_pcb"
+
+[netclass.USB]
+diff_pair_width = "0.25mm"
+diff_pair_gap = "0.15mm"
+
+[rules.diffpair.usb_d]
+pair = "USB_D"
+min_width = "0.15mm"
+max_width = "0.40mm"
+min_gap = "0.12mm"
+max_gap = "0.50mm"
+pad_escape = "2mm"
+max_uncoupled = "2mm"
+"#,
+    )
+    .unwrap();
+
+    // Format canonically so `kinema check --strict` passes the fmt stage cleanly
+    let fmt_out = kinema_in(&dir).args(["fmt"]).output().unwrap();
+    assert!(fmt_out.status.success());
+
+    let r_out = kinema_in(&dir).args(["rules"]).output().unwrap();
+    assert!(r_out.status.success(), "kinema rules failed: {}", String::from_utf8_lossy(&r_out.stderr));
+    let dru = fs::read_to_string(dir.join("board.kicad_dru")).unwrap();
+    assert!(
+        dru.contains("(constraint diff_pair_gap (min 0.12mm))"),
+        "must keep min_gap in .kicad_dru:\n{}",
+        dru
+    );
+    assert!(
+        !dru.contains("(max 0.50mm)"),
+        "must NOT emit diff_pair_gap (max ...) when pad_escape / max_uncoupled is set:\n{}",
+        dru
+    );
+    assert!(
+        !dru.contains("track_width"),
+        "must NOT emit track_width when pad_escape is set:\n{}",
+        dru
+    );
+
+    let ir_out = kinema_in(&dir).args(["ir", "--json"]).output().unwrap();
+    let ir: serde_json::Value =
+        serde_json::from_str(&String::from_utf8_lossy(&ir_out.stdout)).unwrap();
+    let uid = |r: &str| -> String {
+        ir["components"].as_array().unwrap().iter().find(|c| c["refdes"] == r).unwrap()["uuid"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let j1_u = uid("J1");
+    let r1_u = uid("R1");
+    let r2_u = uid("R2");
+    let u1_u = uid("U1");
+
+    // Board with 1.3mm edge-to-edge gap (center spacing 1.55mm @ 0.25mm width) on short pad-fanout
+    // segments inside pad_escape = 2mm of R1/R2 pads, and tightly coupled 0.15mm edge-to-edge gap
+    // (center spacing 0.40mm) along the main run; toggle `uncoupled_main_run` to test failure outside tolerance.
+    let make_board = |uncoupled_main_run: bool| -> String {
+        let main_n_y = if uncoupled_main_run { 21.55 } else { 20.40 };
+        format!(
+            r#"(kicad_pcb
+	(version 20260206)
+	(generator "pcbnew")
+	(generator_version "10.0")
+	(general
+		(thickness 1.6)
+		(legacy_teardrops no)
+	)
+	(paper "A4")
+	(layers
+		(0 "F.Cu" signal)
+		(2 "B.Cu" signal)
+		(13 "F.Paste" user)
+		(15 "B.Paste" user)
+		(5 "F.SilkS" user "F.Silkscreen")
+		(7 "B.SilkS" user "B.Silkscreen")
+		(1 "F.Mask" user)
+		(3 "B.Mask" user)
+		(25 "Edge.Cuts" user)
+		(35 "F.Fab" user)
+		(33 "B.Fab" user)
+	)
+	(setup
+		(pad_to_mask_clearance 0)
+	)
+	(gr_line (start 5 10) (end 50 10) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts") (uuid "00000000-0000-4000-8000-000000000001"))
+	(gr_line (start 50 10) (end 50 30) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts") (uuid "00000000-0000-4000-8000-000000000002"))
+	(gr_line (start 50 30) (end 5 30) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts") (uuid "00000000-0000-4000-8000-000000000003"))
+	(gr_line (start 5 30) (end 5 10) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts") (uuid "00000000-0000-4000-8000-000000000004"))
+	(footprint "proj:USB_C"
+		(layer "F.Cu")
+		(uuid "{j1_u}")
+		(at 10 20 0)
+		(property "Reference" "J1" (at 0 -3 0) (layer "F.SilkS") (effects (font (size 1 1) (thickness 0.15))))
+		(property "Value" "USB_CONN" (at 0 3 0) (layer "F.Fab") (effects (font (size 1 1) (thickness 0.15))))
+		(path "/{j1_u}")
+		(pad "1" smd rect (at 0 0) (size 0.3 0.25) (layers "F.Cu" "F.Mask" "F.Paste") (net "USB_D_P"))
+		(pad "2" smd rect (at 0 0.4) (size 0.3 0.25) (layers "F.Cu" "F.Mask" "F.Paste") (net "USB_D_N"))
+	)
+	(footprint "proj:R_0603"
+		(layer "F.Cu")
+		(uuid "{r1_u}")
+		(at 30 20 0)
+		(property "Reference" "R1" (at 0 -3 0) (layer "F.SilkS") (effects (font (size 1 1) (thickness 0.15))))
+		(property "Value" "27" (at 0 3 0) (layer "F.Fab") (effects (font (size 1 1) (thickness 0.15))))
+		(path "/{r1_u}")
+		(pad "1" smd roundrect (at -0.8 0) (size 0.8 0.8) (layers "F.Cu" "F.Mask" "F.Paste") (roundrect_rratio 0.25) (net "USB_D_P"))
+		(pad "2" smd roundrect (at 0.8 0) (size 0.8 0.8) (layers "F.Cu" "F.Mask" "F.Paste") (roundrect_rratio 0.25) (net "OUT_P"))
+	)
+	(footprint "proj:R_0603"
+		(layer "F.Cu")
+		(uuid "{r2_u}")
+		(at 30 21.55 0)
+		(property "Reference" "R2" (at 0 -3 0) (layer "F.SilkS") (effects (font (size 1 1) (thickness 0.15))))
+		(property "Value" "27" (at 0 3 0) (layer "F.Fab") (effects (font (size 1 1) (thickness 0.15))))
+		(path "/{r2_u}")
+		(pad "1" smd roundrect (at -0.8 0) (size 0.8 0.8) (layers "F.Cu" "F.Mask" "F.Paste") (roundrect_rratio 0.25) (net "USB_D_N"))
+		(pad "2" smd roundrect (at 0.8 0) (size 0.8 0.8) (layers "F.Cu" "F.Mask" "F.Paste") (roundrect_rratio 0.25) (net "OUT_N"))
+	)
+	(footprint "proj:MCU_USB"
+		(layer "F.Cu")
+		(uuid "{u1_u}")
+		(at 42 20 0)
+		(property "Reference" "U1" (at 0 -3 0) (layer "F.SilkS") (effects (font (size 1 1) (thickness 0.15))))
+		(property "Value" "MCU_USB" (at 0 3 0) (layer "F.Fab") (effects (font (size 1 1) (thickness 0.15))))
+		(path "/{u1_u}")
+		(pad "1" smd rect (at 0 0) (size 0.3 0.25) (layers "F.Cu" "F.Mask" "F.Paste") (net "OUT_P"))
+		(pad "2" smd rect (at 0 0.4) (size 0.3 0.25) (layers "F.Cu" "F.Mask" "F.Paste") (net "OUT_N"))
+	)
+	(segment (start 10 20.0) (end 28.0 20.0) (width 0.25) (layer "F.Cu") (net "USB_D_P"))
+	(segment (start 10 20.4) (end 10.5 {main_n_y}) (width 0.25) (layer "F.Cu") (net "USB_D_N"))
+	(segment (start 10.5 {main_n_y}) (end 28.0 {main_n_y}) (width 0.25) (layer "F.Cu") (net "USB_D_N"))
+	(segment (start 28.0 20.0) (end 29.2 20.0) (width 0.25) (layer "F.Cu") (net "USB_D_P"))
+	(segment (start 28.0 {main_n_y}) (end 28.4 21.55) (width 0.25) (layer "F.Cu") (net "USB_D_N"))
+	(segment (start 28.4 21.55) (end 29.2 21.55) (width 0.25) (layer "F.Cu") (net "USB_D_N"))
+)
+"#
+        )
+    };
+
+    // If real kicad-cli is on PATH, verify strict check against real KiCad DRC too!
+    let has_real_kicad_cli = Command::new("kicad-cli")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+
+    if has_real_kicad_cli {
+        fs::write(dir.join("board.kicad_pcb"), make_board(false)).unwrap();
+        let real_pass = kinema_in(&dir)
+            .args(["check", "--strict", "--json"])
+            .output()
+            .unwrap();
+        assert!(
+            real_pass.status.success(),
+            "real kicad-cli strict check must pass when pad fanout is inside pad_escape: {}",
+            String::from_utf8_lossy(&real_pass.stdout)
+        );
+    }
+
+    // Deterministic strict-check verification using a KiCad-10-faithful mock `kicad-cli`
+    // that flags `diff_pair_gap_out_of_range` if `.kicad_dru` contains `diff_pair_gap ... (max ...)`.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let bin_dir = dir.join("mock_bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let mock_cli = bin_dir.join("kicad-cli");
+        fs::write(
+            &mock_cli,
+            r#"#!/bin/sh
+OUT=""
+BOARD=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "-o" ]; then
+    OUT="$2"
+    shift 2
+  else
+    BOARD="$1"
+    shift
+  fi
+done
+DRU="${BOARD%.kicad_pcb}.kicad_dru"
+if [ -f "$DRU" ] && grep -Eq 'constraint diff_pair_gap.*\(max ' "$DRU"; then
+  cat > "$OUT" <<'EOF'
+{
+  "violations": [
+    {
+      "type": "diff_pair_gap_out_of_range",
+      "severity": "error",
+      "description": "Differential pair gap out of range (diffpair_usb_d maximum gap 0.5000 mm; actual 1.3000 mm)"
+    }
+  ]
+}
+EOF
+else
+  echo '{"violations": []}' > "$OUT"
+fi
+exit 0
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&mock_cli, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let orig_path = std::env::var("PATH").unwrap_or_default();
+        let mock_path = format!("{}:{}", bin_dir.display(), orig_path);
+
+        // 1. Passing board: 1.3mm gap only inside 2mm pad_escape, coupled elsewhere
+        fs::write(dir.join("board.kicad_pcb"), make_board(false)).unwrap();
+        let strict_pass = kinema_in(&dir)
+            .env("PATH", &mock_path)
+            .args(["check", "--strict", "--json"])
+            .output()
+            .unwrap();
+        assert!(
+            strict_pass.status.success(),
+            "kinema check --strict must pass when pad fanout exceeds max_gap only inside pad_escape: {}",
+            String::from_utf8_lossy(&strict_pass.stdout)
+        );
+
+        // 2. Failing board: 1.3mm uncoupled main run outside pad_escape (> max_uncoupled = 2mm)
+        fs::write(dir.join("board.kicad_pcb"), make_board(true)).unwrap();
+        let strict_fail = kinema_in(&dir)
+            .env("PATH", &mock_path)
+            .args(["check", "--strict", "--json"])
+            .output()
+            .unwrap();
+        assert!(
+            !strict_fail.status.success(),
+            "kinema check --strict must fail when uncoupled outside pad_escape/max_uncoupled"
+        );
+        let fail_json: serde_json::Value =
+            serde_json::from_str(&String::from_utf8_lossy(&strict_fail.stdout)).unwrap();
+        assert!(
+            fail_json["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|d| d["code"] == "diffpair-mismatch" && d["expected"]["constraint"] == "max_gap"),
+            "expected diffpair-mismatch max_gap violation: {:?}",
+            fail_json
+        );
+    }
 
     let _ = fs::remove_dir_all(&dir);
 }

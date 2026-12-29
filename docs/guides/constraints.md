@@ -77,9 +77,9 @@ Kinema separates differential pair capabilities into three explicit layers:
 
 | Layer | Where Declared | What It Checks / Does |
 | :--- | :--- | :--- |
-| **1. Logical membership & polarity** | `(* diffpair = "USB_D" *)` on `_P`/`_N` wires in `.v` | `kinema check --stage lint` validates 2-wire `_P`/`_N` membership (`diffpair-invalid`) and catches reversed polarity at complementary IC ports (`DP`/`DN`, `D_P`/`D_N`) or across 2-pin series components (`diffpair-mismatch`). `kinema check --stage equiv` catches swapped P/N pads on the PCB (`diffpair-mismatch` + `net-partition-mismatch`). |
+| **1. Logical membership & polarity** | `(* diffpair = "USB_D" *)` on `_P`/`_N` wires in `.v` | `kinema check --stage lint` validates 2-wire `_P`/`_N` membership (`diffpair-invalid`) and catches reversed polarity at complementary IC/connector ports (`DP`/`DN`, `DP`/`DM`, `USB_DP`/`USB_DM`, `DP1`/`DN1`, `D_P`/`D_N`, `D_P`/`D_M`) or across 2-pin series components — including across hierarchical module boundaries (`diffpair-mismatch`). `kinema check --stage equiv` catches swapped P/N pads on the PCB (`diffpair-mismatch` + `net-partition-mismatch`). |
 | **2. Default routing dimensions** | `[netclass.USB]` (`diff_pair_width`, `diff_pair_gap`) in `kinema.toml` | Exported to `.kicad_pro` as KiCad's default interactive routing dimensions. **Not** enforced as hard DRC pass/fail limits by themselves. |
-| **3. Opt-in enforceable geometry limits** | `[rules.diffpair.<name>]` in `kinema.toml` | Generates KiCad `.kicad_dru` `track_width`, `diff_pair_gap`, and optional `skew` constraints AND verifies routed copper width, same-layer edge-to-edge gap, and intra-pair skew during `kinema check` (`diffpair-mismatch`). |
+| **3. Opt-in enforceable geometry limits** | `[rules.diffpair.<name>]` in `kinema.toml` | Selects pairs by unique bare name (e.g. `RP_USB_D`) or full hierarchical name (e.g. `MCU.RP_USB_D`). Verifies routed copper width, same-layer edge-to-edge gap (respecting `pad_escape` and `max_uncoupled`), and intra-pair skew during `kinema check` (`diffpair-mismatch`), and emits non-conflicting bounds to KiCad `.kicad_dru`. |
 
 ### Modeling USB D+/D− Across Series Termination Resistors
 
@@ -128,10 +128,21 @@ max_gap = "0.18mm"
 pad_escape = "2mm"
 ```
 
-### Pad Escapes and Uncoupled Sections
+### Pad Escapes, Uncoupled Sections, and `.kicad_dru` vs. Kinema `equiv` Enforcement
 
-- `pad_escape` (default `0mm`): Radius around each connected pad center where segments are treated as pad-escape fanout and excluded from coupled width/gap enforcement (useful when escaping fine-pitch USB-C or QFN pins).
+- `pad_escape` (default `0mm`): Radius around each connected pad center where segments are treated as pad-escape fanout and excluded from coupled width/gap enforcement (useful when escaping fine-pitch USB-C, QFN, or 0603 series-resistor pads).
 - `max_uncoupled` (default `0mm`): Total routed length outside pad-escape zones permitted to exceed `max_gap` (e.g., short transitions around vias or series pads) before raising [`diffpair-mismatch`](../rules/diffpair-mismatch.md).
+
+Because KiCad DRC evaluates `.kicad_dru` `track_width` and `diff_pair_gap (max ...)` uniformly without `pad_escape` or `max_uncoupled` exemptions, `kinema rules` avoids emitting `.kicad_dru` clauses that would contradict configured escape/uncoupled tolerances:
+
+| `[rules.diffpair.*]` bound | Enforced by Kinema `equiv` | Emitted to KiCad `.kicad_dru` |
+| :--- | :--- | :--- |
+| `min_width` / `max_width` | Always (segments/arcs outside `pad_escape`) | Only when `pad_escape == 0` |
+| `min_gap` | Always (segments outside `pad_escape`) | Always (`diff_pair_gap (min ...)`) |
+| `max_gap` | Always (outside `pad_escape`, allowing up to `max_uncoupled`) | Only when `pad_escape == 0` **and** `max_uncoupled == 0` |
+| `max_skew` | Always (copper + via barrel length) | Always (`skew (max ...)`) |
+
+If no `.kicad_dru` clauses remain for a rule (for example, a rule with only `max_gap` and `pad_escape = "2mm"`), no empty `(rule ...)` block is written to `.kicad_dru`; Kinema still verifies all bounds during `kinema check` / `kinema check --strict`.
 
 ## Running Verification
 
