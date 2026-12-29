@@ -1566,3 +1566,252 @@ endmodule
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// Issue #25: Differential pair polarity detection for RP2350B (`USB_DP`/`USB_DM`),
+/// USB-C numbered ports (`DP1`/`DN1`, `DP2`/`DN2`), cross-module series resistors
+/// (`top.v` -> `mcu.v`), and hierarchical `<scope>.<pair>` lookup in `[rules.diffpair.*]`.
+#[test]
+fn test_issue25_diffpair_rp2350_usbc_cross_module_and_scoped_rules() {
+    let dir = make_temp_dir("issue25_diffpair");
+    fs::create_dir_all(dir.join("src")).unwrap();
+    fs::create_dir_all(dir.join("footprints/proj.pretty")).unwrap();
+    fs::write(
+        dir.join("fp-lib-table"),
+        r#"(fp_lib_table
+  (version 7)
+  (lib (name "proj")(type "KiCad")(uri "${KIPRJMOD}/footprints/proj.pretty")(options "")(descr ""))
+)
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("footprints/proj.pretty/USB_C_16P.kicad_mod"),
+        r#"(footprint "USB_C_16P" (layer "F.Cu")
+  (pad "A6" smd rect (at 0 0) (size 0.3 0.6) (layers "F.Cu"))
+  (pad "A7" smd rect (at 0.5 0) (size 0.3 0.6) (layers "F.Cu"))
+  (pad "B6" smd rect (at 1.0 0) (size 0.3 0.6) (layers "F.Cu"))
+  (pad "B7" smd rect (at 1.5 0) (size 0.3 0.6) (layers "F.Cu"))
+)
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("footprints/proj.pretty/RP2350B_QFN.kicad_mod"),
+        r#"(footprint "RP2350B_QFN" (layer "F.Cu")
+  (pad "1" smd rect (at 0 0) (size 0.3 0.3) (layers "F.Cu"))
+  (pad "2" smd rect (at 0.5 0) (size 0.3 0.3) (layers "F.Cu"))
+)
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("footprints/proj.pretty/R_0603.kicad_mod"),
+        r#"(footprint "R_0603" (layer "F.Cu")
+  (pad "1" smd rect (at -0.8 0) (size 0.8 0.8) (layers "F.Cu"))
+  (pad "2" smd rect (at 0.8 0) (size 0.8 0.8) (layers "F.Cu"))
+)
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        dir.join("kinema.toml"),
+        r#"[project]
+name = "rp2350_usb"
+sources = ["src/*.v"]
+libraries = []
+board = "board.kicad_pcb"
+
+[rules.diffpair.usb_d]
+pair = "USB_D"
+min_gap = "0.12mm"
+max_gap = "0.50mm"
+pad_escape = "2mm"
+
+[rules.diffpair.rp_usb_d]
+pair = "MCU.RP_USB_D"
+min_gap = "0.12mm"
+max_gap = "0.50mm"
+pad_escape = "2mm"
+"#,
+    )
+    .unwrap();
+
+    let top_v = r#"(* footprint = "proj:USB_C_16P", prefix = "J" *)
+module USBC (
+    (* pad = "A6", etype = "bidirectional" *) inout DP1,
+    (* pad = "A7", etype = "bidirectional" *) inout DN1,
+    (* pad = "B6", etype = "bidirectional" *) inout DP2,
+    (* pad = "B7", etype = "bidirectional" *) inout DN2
+);
+endmodule
+
+(* footprint = "proj:RP2350B_QFN", prefix = "U" *)
+module RP2350B (
+    (* pad = "1", etype = "bidirectional" *) inout USB_DP,
+    (* pad = "2", etype = "bidirectional" *) inout USB_DM
+);
+endmodule
+
+(* footprint = "proj:R_0603", prefix = "R" *)
+module RES #(parameter value = "") (
+    (* pad = "1", etype = "passive" *) inout A,
+    (* pad = "2", etype = "passive" *) inout B
+);
+endmodule
+
+module top ();
+    (* diffpair = "USB_D" *)
+    wire USB_D_P;
+    (* diffpair = "USB_D" *)
+    wire USB_D_N;
+
+    (* id = "j_usb" *)
+    USBC J_USB (
+        .DP1(USB_D_P),
+        .DN1(USB_D_N),
+        .DP2(USB_D_P),
+        .DN2(USB_D_N)
+    );
+
+    mcu_sub MCU (
+        .USB_D_P(USB_D_P),
+        .USB_D_N(USB_D_N)
+    );
+endmodule
+"#;
+
+    let mcu_v = r#"module mcu_sub (
+    (* etype = "bidirectional" *) inout USB_D_P,
+    (* etype = "bidirectional" *) inout USB_D_N
+);
+    (* diffpair = "RP_USB_D" *)
+    wire RP_USB_D_P;
+    (* diffpair = "RP_USB_D" *)
+    wire RP_USB_D_N;
+
+    (* id = "r_usb_dp" *)
+    RES #(.value("27")) R_USB_DP (
+        .A(RP_USB_D_P),
+        .B(USB_D_P)
+    );
+
+    (* id = "r_usb_dm" *)
+    RES #(.value("27")) R_USB_DM (
+        .A(RP_USB_D_N),
+        .B(USB_D_N)
+    );
+
+    (* id = "u_mcu" *)
+    RP2350B U_MCU (
+        .USB_DP(RP_USB_D_P),
+        .USB_DM(RP_USB_D_N)
+    );
+endmodule
+"#;
+
+    fs::write(dir.join("src/top.v"), top_v).unwrap();
+    fs::write(dir.join("src/mcu.v"), mcu_v).unwrap();
+
+    // 1. Valid design + scoped `pair = "MCU.RP_USB_D"` passes lint AND `kinema rules`
+    let lint_ok = kinema_in(&dir)
+        .args(["check", "--stage", "lint", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        lint_ok.status.success(),
+        "valid RP2350B + USB-C + scoped pair must pass lint: {}",
+        String::from_utf8_lossy(&lint_ok.stdout)
+    );
+    let rules_ok = kinema_in(&dir).args(["rules"]).output().unwrap();
+    assert!(
+        rules_ok.status.success(),
+        "pair = \"MCU.RP_USB_D\" must resolve in kinema rules: {}",
+        String::from_utf8_lossy(&rules_ok.stderr)
+    );
+    let dru = fs::read_to_string(dir.join("board.kicad_dru")).unwrap();
+    assert!(dru.contains("MCU.RP_USB_D_P") && dru.contains("MCU.RP_USB_D_N"));
+
+    // 2. Swapping USB_DP / USB_DM on RP2350B must fail lint with diffpair-mismatch (no duplicates)
+    let mcu_swap_pins = mcu_v
+        .replace(".USB_DP(RP_USB_D_P)", ".USB_DP(RP_USB_D_N)")
+        .replace(".USB_DM(RP_USB_D_N)", ".USB_DM(RP_USB_D_P)");
+    fs::write(dir.join("src/mcu.v"), &mcu_swap_pins).unwrap();
+    let lint_mcu_swap = kinema_in(&dir)
+        .args(["check", "--stage", "lint", "--json"])
+        .output()
+        .unwrap();
+    assert!(!lint_mcu_swap.status.success(), "swapped RP2350B USB_DP/USB_DM must fail lint");
+    let mcu_swap_json: serde_json::Value =
+        serde_json::from_str(&String::from_utf8_lossy(&lint_mcu_swap.stdout)).unwrap();
+    let mcu_dp_errs: Vec<_> = mcu_swap_json["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["code"] == "diffpair-mismatch")
+        .collect();
+    assert_eq!(
+        mcu_dp_errs.len(),
+        2,
+        "expected exactly 2 pin diagnostics (USB_DP & USB_DM) without duplicates: {:?}",
+        mcu_dp_errs
+    );
+
+    // 3. Swapping USB-C DP1/DN1 on top.v must fail lint
+    fs::write(dir.join("src/mcu.v"), mcu_v).unwrap();
+    let top_swap_usbc = top_v
+        .replace(".DP1(USB_D_P)", ".DP1(USB_D_N)")
+        .replace(".DN1(USB_D_N)", ".DN1(USB_D_P)");
+    fs::write(dir.join("src/top.v"), &top_swap_usbc).unwrap();
+    let lint_usbc_swap = kinema_in(&dir)
+        .args(["check", "--stage", "lint", "--json"])
+        .output()
+        .unwrap();
+    assert!(!lint_usbc_swap.status.success(), "swapped USB-C DP1/DN1 must fail lint");
+    let usbc_swap_json: serde_json::Value =
+        serde_json::from_str(&String::from_utf8_lossy(&lint_usbc_swap.stdout)).unwrap();
+    assert!(
+        usbc_swap_json["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "diffpair-mismatch" && d["message"].as_str().unwrap().contains("DP1")),
+        "expected diffpair-mismatch for DP1: {:?}",
+        usbc_swap_json
+    );
+
+    // 4. Crossing cross-module series resistors inside mcu.v (.A(RP_USB_D_P), .B(USB_D_N)) must fail lint
+    fs::write(dir.join("src/top.v"), top_v).unwrap();
+    let mcu_swap_series = mcu_v
+        .replace(".B(USB_D_P)", ".B(USB_D_N_TMP)")
+        .replace(".B(USB_D_N)", ".B(USB_D_P)")
+        .replace(".B(USB_D_N_TMP)", ".B(USB_D_N)");
+    fs::write(dir.join("src/mcu.v"), &mcu_swap_series).unwrap();
+    let lint_series_swap = kinema_in(&dir)
+        .args(["check", "--stage", "lint", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        !lint_series_swap.status.success(),
+        "crossed cross-module series resistors in mcu.v must fail lint"
+    );
+    let series_json: serde_json::Value =
+        serde_json::from_str(&String::from_utf8_lossy(&lint_series_swap.stdout)).unwrap();
+    let series_errs: Vec<_> = series_json["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["code"] == "diffpair-mismatch")
+        .collect();
+    assert_eq!(
+        series_errs.len(),
+        2,
+        "expected 2 diffpair-mismatch errors (for R_USB_DP and R_USB_DM): {:?}",
+        series_errs
+    );
+    assert!(series_errs
+        .iter()
+        .all(|d| d["message"].as_str().unwrap().contains("opposite differential polarities")));
+
+    let _ = fs::remove_dir_all(&dir);
+}

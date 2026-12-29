@@ -2,7 +2,9 @@ pub mod checker;
 pub mod physical;
 
 pub use checker::{check_equivalence, check_equivalence_with_rules};
-pub use physical::{compute_net_route_stats, validate_rules_config, NetRouteStats};
+pub use physical::{
+    check_ir_diffpair_polarity, compute_net_route_stats, validate_rules_config, NetRouteStats,
+};
 
 #[cfg(test)]
 mod tests {

@@ -8,7 +8,7 @@ use kinema_lint::codes;
 use kinema_lint::diagnostic::{Diagnostic, Related, Subject};
 use kinema_syntax::ast::SourceLocation;
 use kinema_syntax::project::RulesSection;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 const EPS: f64 = 1e-6;
 
@@ -106,9 +106,155 @@ pub fn validate_rules_config(
     diags
 }
 
+/// Check differential pair polarity on the elaborated `FlatNetlistIR` (#25):
+/// - Every leaf component pad with complementary polarity port naming (`USB_DP`/`USB_DM`,
+///   `DP1`/`DN1`, `D_P`/`D_N`, etc.) must match the polarity of the differential pair net.
+/// - Every 2-pad series component bridging two distinct differential pairs must preserve polarity
+///   (catching cross-module series resistors whose upstream pair was declared in a parent module).
+pub fn check_ir_diffpair_polarity(ir: &FlatNetlistIR, stage: &str) -> Vec<Diagnostic> {
+    let mut diags = Vec::new();
+    if ir.diffpairs.is_empty() {
+        return diags;
+    }
+
+    let mut net_to_dp: HashMap<&str, (&str, bool)> = HashMap::new();
+    for dp in &ir.diffpairs {
+        net_to_dp.insert(dp.positive_net.as_str(), (dp.name.as_str(), true));
+        net_to_dp.insert(dp.negative_net.as_str(), (dp.name.as_str(), false));
+    }
+
+    let mut pad_to_net: HashMap<(&str, &str), &str> = HashMap::new();
+    for net in &ir.nets {
+        for pad in &net.pads {
+            pad_to_net.insert(
+                (pad.component_path.as_str(), pad.pad_number.as_str()),
+                net.name.as_str(),
+            );
+        }
+    }
+
+    for comp in &ir.components {
+        let all_ports: HashSet<&str> = comp.pads.iter().map(|p| p.port_name.as_str()).collect();
+        let mut bridged: Vec<(&str, &str, bool)> = Vec::new();
+
+        for pad in &comp.pads {
+            let Some(&net_name) = pad_to_net.get(&(comp.path.as_str(), pad.pad_number.as_str()))
+            else {
+                continue;
+            };
+            let Some(&(pair_name, net_is_pos)) = net_to_dp.get(net_name) else {
+                continue;
+            };
+
+            if let Some(port_is_pos) =
+                kinema_lint::infer_port_polarity(&pad.port_name, &all_ports)
+            {
+                if net_is_pos != port_is_pos {
+                    let expected_pol = if port_is_pos {
+                        "positive (_P)"
+                    } else {
+                        "negative (_N)"
+                    };
+                    let actual_pol = if net_is_pos {
+                        "positive (_P)"
+                    } else {
+                        "negative (_N)"
+                    };
+                    diags.push(Diagnostic {
+                        stage: stage.into(),
+                        code: codes::DIFFPAIR_MISMATCH.into(),
+                        severity: "error".into(),
+                        location: None,
+                        subject: Subject {
+                            kind: "pin".into(),
+                            name: Some(format!("{}.{}", comp.refdes, pad.port_name)),
+                            path: Some(format!("{}.{}", comp.path, pad.port_name)),
+                            id: Some(comp.identity_key.clone()),
+                            ref_des: Some(comp.refdes.clone()),
+                            pad: Some(pad.pad_number.clone()),
+                        },
+                        related: vec![Related {
+                            role: "diffpair".into(),
+                            name: Some(pair_name.to_string()),
+                            location: None,
+                        }],
+                        expected: Some(serde_json::json!({
+                            "pair": pair_name,
+                            "polarity": expected_pol,
+                        })),
+                        actual: Some(serde_json::json!({
+                            "net": net_name,
+                            "polarity": actual_pol,
+                        })),
+                        fix: Some(format!(
+                            "Connect the {} member of differential pair '{}' to {}.{}",
+                            expected_pol, pair_name, comp.refdes, pad.port_name
+                        )),
+                        message: format!(
+                            "Differential pair '{}' polarity reversed at {}.{} ({}): {} net '{}' connected to {} port '{}'",
+                            pair_name, comp.refdes, pad.port_name, comp.path, actual_pol, net_name, expected_pol, pad.port_name
+                        ),
+                    });
+                }
+            }
+
+            if comp.pads.len() == 2 {
+                bridged.push((pair_name, net_name, net_is_pos));
+            }
+        }
+
+        if comp.pads.len() == 2 && bridged.len() == 2 {
+            let (p0, n0, pos0) = bridged[0];
+            let (p1, n1, pos1) = bridged[1];
+            if p0 != p1 && pos0 != pos1 {
+                diags.push(Diagnostic {
+                    stage: stage.into(),
+                    code: codes::DIFFPAIR_MISMATCH.into(),
+                    severity: "error".into(),
+                    location: None,
+                    subject: Subject {
+                        kind: "component".into(),
+                        name: Some(comp.refdes.clone()),
+                        path: Some(comp.path.clone()),
+                        id: Some(comp.identity_key.clone()),
+                        ref_des: Some(comp.refdes.clone()),
+                        pad: None,
+                    },
+                    related: vec![
+                        Related {
+                            role: "endpoint-a".into(),
+                            name: Some(format!("{} ({})", n0, p0)),
+                            location: None,
+                        },
+                        Related {
+                            role: "endpoint-b".into(),
+                            name: Some(format!("{} ({})", n1, p1)),
+                            location: None,
+                        },
+                    ],
+                    expected: Some(serde_json::json!(
+                        "matching polarity across series component"
+                    )),
+                    actual: Some(serde_json::json!({ "from": n0, "to": n1 })),
+                    fix: Some(format!(
+                        "Connect matching polarity nets across series component '{}' ({}) (positive-to-positive and negative-to-negative)",
+                        comp.refdes, comp.path
+                    )),
+                    message: format!(
+                        "Series component '{}' ({}) bridges opposite differential polarities: '{}' ({}) to '{}' ({})",
+                        comp.refdes, comp.path, n0, p0, n1, p1
+                    ),
+                });
+            }
+        }
+    }
+
+    diags
+}
+
 /// Run all physical board verification checks:
 /// - Bounded `(* nearby = "<dist>" *)` decoupling pad-centre distance (#19)
-/// - Differential pair polarity & opt-in width/gap/skew geometry (#20)
+/// - Differential pair polarity & opt-in width/gap/skew geometry (#20, #25)
 /// - Maximum/minimum routed length rules (#21)
 /// - Matched group skew rules (#22)
 pub fn check_physical_constraints(
@@ -122,7 +268,8 @@ pub fn check_physical_constraints(
     // 1. Bounded nearby / decoupling distance (#19)
     check_nearby_distances(ir, comp_to_pcb, diags);
 
-    // 2. Differential pair board-level polarity check (#20)
+    // 2. Differential pair IR & board-level polarity checks (#20, #25)
+    diags.extend(check_ir_diffpair_polarity(ir, "equiv"));
     check_diffpair_board_polarity(ir, pcb_pad_to_net, diags);
 
     // 3. Rules-driven checks (#20, #21, #22)

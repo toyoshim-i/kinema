@@ -4,7 +4,9 @@ use super::common::{
 use super::CommandResult;
 use clap::ValueEnum;
 use kinema_elab::elaborate_sources;
-use kinema_equiv::{check_equivalence_with_rules, validate_rules_config};
+use kinema_equiv::{
+    check_equivalence_with_rules, check_ir_diffpair_polarity, validate_rules_config,
+};
 use kinema_fmt::format_str;
 use kinema_kicad::footprint::{FootprintResolver, FootprintResolverOptions};
 use kinema_kicad::{parse_kicad_pcb, parse_kicad_pcb_with_geometry};
@@ -177,6 +179,40 @@ pub fn run_check(args: &CheckArgs) -> CommandResult {
 
         match elaborate_sources(&source_files) {
             Ok(ir) => {
+                let ir_dp_diags = check_ir_diffpair_polarity(&ir, "lint");
+                for d in ir_dp_diags {
+                    let already_reported = all_diags.iter().any(|existing| {
+                        if existing.code != codes::DIFFPAIR_MISMATCH
+                            || existing.subject.kind != d.subject.kind
+                        {
+                            return false;
+                        }
+                        if existing.subject.name == d.subject.name {
+                            return true;
+                        }
+                        // AST lint uses "<inst>.<port>" or "<inst>" while IR uses "<ref>.<port>"
+                        // with hierarchical path "<scope>.<inst>.<port>" or "<scope>.<inst>".
+                        if let Some(ir_path) = &d.subject.path {
+                            let ir_leaf_tail = if d.subject.kind == "pin" {
+                                let parts: Vec<&str> = ir_path.split('.').collect();
+                                if parts.len() >= 2 {
+                                    format!("{}.{}", parts[parts.len() - 2], parts[parts.len() - 1])
+                                } else {
+                                    ir_path.clone()
+                                }
+                            } else {
+                                ir_path.rsplit('.').next().unwrap_or(ir_path).to_string()
+                            };
+                            if existing.subject.name.as_deref() == Some(ir_leaf_tail.as_str()) {
+                                return true;
+                            }
+                        }
+                        false
+                    });
+                    if !already_reported {
+                        all_diags.push(d);
+                    }
+                }
                 let rule_diags = validate_rules_config(&ir, config.rules.as_ref(), "lint");
                 all_diags.extend(rule_diags);
             }
@@ -240,6 +276,37 @@ pub fn run_check(args: &CheckArgs) -> CommandResult {
                                             && all_diags.iter().any(|existing| {
                                                 existing.code == codes::RULE_CONFIG_INVALID
                                                     && existing.message == d.message
+                                            })
+                                        {
+                                            continue;
+                                        }
+                                        if d.code == codes::DIFFPAIR_MISMATCH
+                                            && (d.subject.kind == "pin" || d.subject.kind == "component")
+                                            && all_diags.iter().any(|existing| {
+                                                if existing.code != codes::DIFFPAIR_MISMATCH
+                                                    || existing.subject.kind != d.subject.kind
+                                                {
+                                                    return false;
+                                                }
+                                                if existing.subject.path == d.subject.path
+                                                    || existing.subject.name == d.subject.name
+                                                {
+                                                    return true;
+                                                }
+                                                if let Some(ir_path) = &d.subject.path {
+                                                    let ir_leaf_tail = if d.subject.kind == "pin" {
+                                                        let parts: Vec<&str> = ir_path.split('.').collect();
+                                                        if parts.len() >= 2 {
+                                                            format!("{}.{}", parts[parts.len() - 2], parts[parts.len() - 1])
+                                                        } else {
+                                                            ir_path.clone()
+                                                        }
+                                                    } else {
+                                                        ir_path.rsplit('.').next().unwrap_or(ir_path).to_string()
+                                                    };
+                                                    return existing.subject.name.as_deref() == Some(ir_leaf_tail.as_str());
+                                                }
+                                                false
                                             })
                                         {
                                             continue;

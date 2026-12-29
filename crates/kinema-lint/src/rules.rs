@@ -1646,37 +1646,106 @@ fn check_unit(attr: &Attr, diags: &mut Vec<Diagnostic>) {
 }
 
 /// Infer explicit differential polarity from a port name only if its complementary port
-/// exists on the same module (e.g., DP/DN, USB_DP/USB_DN, D_P/D_N, TX_P/TX_N, D+/D-).
-fn infer_port_polarity(port_name: &str, all_ports: &HashSet<&str>) -> Option<bool> {
-    let pairs: &[(&str, &str)] = &[
-        ("_P", "_N"),
-        ("_p", "_n"),
-        ("_DP", "_DN"),
-        ("_dp", "_dn"),
-        ("_PLUS", "_MINUS"),
-        ("+", "-"),
+/// exists on the same module (e.g., DP/DN, DP/DM, USB_DP/USB_DM, DP1/DN1, DP2/DN2,
+/// D_P/D_N, D_P/D_M, TX_P/TX_N, D+/D-).
+pub fn infer_port_polarity(port_name: &str, all_ports: &HashSet<&str>) -> Option<bool> {
+    let digit_start = port_name
+        .rfind(|c: char| !c.is_ascii_digit())
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    let (base, num) = port_name.split_at(digit_start);
+
+    // 1. Exact base matches (with optional trailing digits, e.g. DP/DN, DP/DM, DP1/DN1, D_P/D_M)
+    let exact_bases: &[(&str, &str)] = &[
+        ("DP", "DN"),
+        ("dp", "dn"),
+        ("DP", "DM"),
+        ("dp", "dm"),
+        ("D_P", "D_N"),
+        ("d_p", "d_n"),
+        ("D_P", "D_M"),
+        ("d_p", "d_m"),
+        ("DPLUS", "DMINUS"),
+        ("dplus", "dminus"),
+        ("D_PLUS", "D_MINUS"),
+        ("d_plus", "d_minus"),
+        ("D+", "D-"),
+        ("d+", "d-"),
     ];
-    for &(pos_sfx, neg_sfx) in pairs {
-        if let Some(stem) = port_name.strip_suffix(pos_sfx) {
-            let counterpart = format!("{}{}", stem, neg_sfx);
+    for &(pos, neg) in exact_bases {
+        if base == pos {
+            let counterpart = format!("{}{}", neg, num);
             if all_ports.contains(counterpart.as_str()) {
                 return Some(true);
             }
-        }
-        if let Some(stem) = port_name.strip_suffix(neg_sfx) {
-            let counterpart = format!("{}{}", stem, pos_sfx);
+        } else if base == neg {
+            let counterpart = format!("{}{}", pos, num);
             if all_ports.contains(counterpart.as_str()) {
                 return Some(false);
             }
         }
     }
-    match port_name {
-        "DP" if all_ports.contains("DN") => Some(true),
-        "DN" if all_ports.contains("DP") => Some(false),
-        "DPLUS" if all_ports.contains("DMINUS") => Some(true),
-        "DMINUS" if all_ports.contains("DPLUS") => Some(false),
-        _ => None,
+
+    // 2. Suffix matches on non-empty stem (with optional trailing digits, e.g. USB_DP/USB_DM, TX_P1/TX_N1)
+    let suffix_pairs: &[(&str, &str)] = &[
+        ("_DP", "_DN"),
+        ("_dp", "_dn"),
+        ("_DP", "_DM"),
+        ("_dp", "_dm"),
+        ("_PLUS", "_MINUS"),
+        ("_plus", "_minus"),
+        ("_P", "_N"),
+        ("_p", "_n"),
+        ("_P", "_M"),
+        ("_p", "_m"),
+        ("+", "-"),
+    ];
+    for &(pos_sfx, neg_sfx) in suffix_pairs {
+        if let Some(stem) = base.strip_suffix(pos_sfx) {
+            if !stem.is_empty() {
+                let counterpart = format!("{}{}{}", stem, neg_sfx, num);
+                if all_ports.contains(counterpart.as_str()) {
+                    return Some(true);
+                }
+            }
+        }
+        if let Some(stem) = base.strip_suffix(neg_sfx) {
+            if !stem.is_empty() {
+                let counterpart = format!("{}{}{}", stem, pos_sfx, num);
+                if all_ports.contains(counterpart.as_str()) {
+                    return Some(false);
+                }
+            }
+        }
     }
+
+    // 3. Digit-preceded P/N or P/M suffix (e.g., D1P/D1N, TX0P/TX0N, USB1P/USB1M)
+    if num.is_empty() && base.len() >= 2 {
+        let (stem, last) = base.split_at(base.len() - 1);
+        if stem.chars().last().is_some_and(|c| c.is_ascii_digit()) {
+            match last {
+                "P" if all_ports.contains(format!("{}N", stem).as_str())
+                    || all_ports.contains(format!("{}M", stem).as_str()) =>
+                {
+                    return Some(true);
+                }
+                "N" | "M" if all_ports.contains(format!("{}P", stem).as_str()) => {
+                    return Some(false);
+                }
+                "p" if all_ports.contains(format!("{}n", stem).as_str())
+                    || all_ports.contains(format!("{}m", stem).as_str()) =>
+                {
+                    return Some(true);
+                }
+                "n" | "m" if all_ports.contains(format!("{}p", stem).as_str()) => {
+                    return Some(false);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    None
 }
 
 fn check_instance_diffpair_polarity<F>(

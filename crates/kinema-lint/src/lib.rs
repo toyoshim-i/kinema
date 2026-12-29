@@ -3,7 +3,7 @@ pub mod diagnostic;
 pub mod rules;
 
 pub use diagnostic::{Diagnostic, LintReport, Related, Subject};
-pub use rules::{check_rules, check_rules_with_resolver};
+pub use rules::{check_rules, check_rules_with_resolver, infer_port_polarity};
 
 use kinema_syntax::ast::SourceFile;
 use kinema_syntax::parser::parse;
@@ -939,6 +939,87 @@ endmodule
             rep_series.diagnostics.iter().any(|d| d.code == "diffpair-mismatch" && d.message.contains("opposite differential polarities")),
             "crossed series resistor between USB_CON and USB_MCU must trigger diffpair-mismatch: {:?}",
             rep_series.diagnostics
+        );
+    }
+
+    #[test]
+    fn test_issue25_diffpair_dp_dm_and_numbered_usbc_ports() {
+        use std::collections::HashSet;
+
+        // Unit tests for infer_port_polarity patterns
+        let rp2350: HashSet<&str> = ["USB_DP", "USB_DM", "VCC", "GND"].into_iter().collect();
+        assert_eq!(infer_port_polarity("USB_DP", &rp2350), Some(true));
+        assert_eq!(infer_port_polarity("USB_DM", &rp2350), Some(false));
+        assert_eq!(infer_port_polarity("VCC", &rp2350), None);
+
+        let usbc: HashSet<&str> = ["DP1", "DN1", "DP2", "DN2", "CC1", "CC2", "SBU1", "SBU2"]
+            .into_iter()
+            .collect();
+        assert_eq!(infer_port_polarity("DP1", &usbc), Some(true));
+        assert_eq!(infer_port_polarity("DN1", &usbc), Some(false));
+        assert_eq!(infer_port_polarity("DP2", &usbc), Some(true));
+        assert_eq!(infer_port_polarity("DN2", &usbc), Some(false));
+        assert_eq!(infer_port_polarity("CC1", &usbc), None);
+        assert_eq!(infer_port_polarity("CC2", &usbc), None);
+
+        let numbered_dm: HashSet<&str> = ["DP1", "DM1", "D_P", "D_M"].into_iter().collect();
+        assert_eq!(infer_port_polarity("DP1", &numbered_dm), Some(true));
+        assert_eq!(infer_port_polarity("DM1", &numbered_dm), Some(false));
+        assert_eq!(infer_port_polarity("D_P", &numbered_dm), Some(true));
+        assert_eq!(infer_port_polarity("D_M", &numbered_dm), Some(false));
+
+        // Lint tests with RP2350B (USB_DP/USB_DM) and USB-C receptacle (DP1/DN1 + DP2/DN2)
+        let base_code = r#"
+(* prefix = "J", footprint = "USB_C_16P" *)
+module USBC (
+    (* pad = "A6", etype = "bidirectional" *) inout DP1,
+    (* pad = "A7", etype = "bidirectional" *) inout DN1,
+    (* pad = "B6", etype = "bidirectional" *) inout DP2,
+    (* pad = "B7", etype = "bidirectional" *) inout DN2
+);
+endmodule
+(* prefix = "U", footprint = "QFN-80" *)
+module RP2350B (
+    (* pad = "1", etype = "bidirectional" *) inout USB_DP,
+    (* pad = "2", etype = "bidirectional" *) inout USB_DM
+);
+endmodule
+module top ();
+    (* diffpair = "USB_D" *)
+    wire USB_D_P;
+    (* diffpair = "USB_D" *)
+    wire USB_D_N;
+    USBC J1 (.DP1(USB_D_P), .DN1(USB_D_N), .DP2(USB_D_P), .DN2(USB_D_N));
+    RP2350B U_MCU (.USB_DP(USB_D_P), .USB_DM(USB_D_N));
+endmodule
+"#;
+        let rep_ok = lint_source_files(&[parse("ok.v", base_code).unwrap()]);
+        assert!(
+            !rep_ok.diagnostics.iter().any(|d| d.code == "diffpair-mismatch"),
+            "valid RP2350B + USB-C wiring must pass: {:?}",
+            rep_ok.diagnostics
+        );
+
+        let swapped_mcu = base_code.replace(
+            "RP2350B U_MCU (.USB_DP(USB_D_P), .USB_DM(USB_D_N));",
+            "RP2350B U_MCU (.USB_DP(USB_D_N), .USB_DM(USB_D_P));",
+        );
+        let rep_mcu = lint_source_files(&[parse("swapped_mcu.v", &swapped_mcu).unwrap()]);
+        assert!(
+            rep_mcu.diagnostics.iter().any(|d| d.code == "diffpair-mismatch"),
+            "swapped RP2350B USB_DP/USB_DM must fail lint: {:?}",
+            rep_mcu.diagnostics
+        );
+
+        let swapped_usbc = base_code.replace(
+            "USBC J1 (.DP1(USB_D_P), .DN1(USB_D_N), .DP2(USB_D_P), .DN2(USB_D_N));",
+            "USBC J1 (.DP1(USB_D_P), .DN1(USB_D_N), .DP2(USB_D_N), .DN2(USB_D_P));",
+        );
+        let rep_usbc = lint_source_files(&[parse("swapped_usbc.v", &swapped_usbc).unwrap()]);
+        assert!(
+            rep_usbc.diagnostics.iter().any(|d| d.code == "diffpair-mismatch" && d.message.contains("DP2")),
+            "swapped USB-C DP2/DN2 must fail lint: {:?}",
+            rep_usbc.diagnostics
         );
     }
 }

@@ -364,16 +364,43 @@ pub fn resolve_physical_rules(
             rule_ok = false;
         }
 
+        let diffpair_scoped_name = |dp: &DiffPair| -> String {
+            if dp.name.contains('.') {
+                dp.name.clone()
+            } else if let Some((scope, _)) = dp.positive_net.rsplit_once('.') {
+                format!("{}.{}", scope, dp.name)
+            } else {
+                dp.name.clone()
+            }
+        };
+
         let mut resolved_pairs = Vec::new();
         for req in &requested_pairs {
-            let exact: Vec<&DiffPair> = ir.diffpairs.iter().filter(|d| d.name == *req).collect();
-            if let Some(dp) = exact.first() {
-                resolved_pairs.push((*dp).clone());
+            let exact: Vec<&DiffPair> = ir
+                .diffpairs
+                .iter()
+                .filter(|d| d.name == *req || diffpair_scoped_name(d) == *req)
+                .collect();
+            if exact.len() == 1 {
+                resolved_pairs.push(exact[0].clone());
+            } else if exact.len() > 1 {
+                errors.push(RuleValidationError {
+                    rule_kind: "diffpair".into(),
+                    rule_name: rule_name.clone(),
+                    message: format!(
+                        "differential pair '{}' is ambiguous across hierarchical scopes; use full scoped name",
+                        req
+                    ),
+                });
+                rule_ok = false;
             } else {
+                let suffix = format!(".{}", req);
                 let suffix_match: Vec<&DiffPair> = ir
                     .diffpairs
                     .iter()
-                    .filter(|d| d.name.ends_with(&format!(".{}", req)))
+                    .filter(|d| {
+                        d.name.ends_with(&suffix) || diffpair_scoped_name(d).ends_with(&suffix)
+                    })
                     .collect();
                 if suffix_match.len() == 1 {
                     resolved_pairs.push(suffix_match[0].clone());
