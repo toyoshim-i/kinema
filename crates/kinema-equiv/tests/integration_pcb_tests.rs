@@ -136,3 +136,48 @@ fn test_timer_core_ref_mismatch_fails() {
     let has_ref_or_missing = report.diagnostics.iter().any(|d| d.code == "ref-mismatch" || d.code == "component-missing");
     assert!(has_ref_or_missing, "Expected ref-mismatch or component-missing: {:?}", report.diagnostics);
 }
+
+#[test]
+fn test_issue27_kicad10_fixtures_are_valid_version_20260206_sexprs() {
+    let fixtures = [
+        "timer_core_matching.kicad_pcb",
+        "timer_core_component_extra.kicad_pcb",
+        "timer_core_component_missing.kicad_pcb",
+        "timer_core_field_mismatch.kicad_pcb",
+        "timer_core_footprint_mismatch.kicad_pcb",
+        "timer_core_misconnected.kicad_pcb",
+        "timer_core_ref_mismatch.kicad_pcb",
+        "timer_core_unrouted.kicad_pcb",
+    ];
+
+    for name in fixtures {
+        let p = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(name);
+        let content = fs::read_to_string(&p).unwrap_or_else(|e| panic!("read {}: {}", name, e));
+        assert!(
+            !content.contains(';'),
+            "Fixture {} must not contain illegal S-expression ';' comments",
+            name
+        );
+        let sexpr = kinema_kicad::sexpr::parse_sexpr(&content)
+            .unwrap_or_else(|e| panic!("Fixture {} failed strict S-expression parse: {}", name, e));
+        assert_eq!(sexpr.tag(), Some("kicad_pcb"));
+        let version = sexpr
+            .find_child("version")
+            .and_then(|v| v.as_list())
+            .and_then(|v| v.get(1))
+            .and_then(|v| v.as_str());
+        assert_eq!(
+            version,
+            Some("20260206"),
+            "Fixture {} must use authentic KiCad 10 version 20260206",
+            name
+        );
+        assert!(
+            sexpr.find_children("net").is_empty(),
+            "Fixture {} must use KiCad 10 inline named nets without top-level (net ...) table",
+            name
+        );
+    }
+}
