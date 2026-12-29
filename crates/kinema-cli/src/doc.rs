@@ -327,6 +327,12 @@ fn score_page(page: &DocPage, raw_query: &str, query_tokens: &[String]) -> (usiz
     (score, matched_terms)
 }
 
+fn is_index_or_toc_page(page: &DocPage) -> bool {
+    let id = page.id.to_ascii_lowercase();
+    let cat = page.category.to_ascii_lowercase();
+    matches!(id.as_str(), "summary" | "readme" | "introduction" | "index") || cat == "intro"
+}
+
 /// Offline ranked search across all embedded documentation pages by task phrase, command name,
 /// title, aliases, summary, section headings, and examples.
 pub fn search_topics(engine: &DocEngine, query: &str, limit: usize) -> Vec<TopicSuggestion> {
@@ -341,6 +347,9 @@ pub fn search_topics(engine: &DocEngine, query: &str, limit: usize) -> Vec<Topic
 
     let mut ranked: Vec<TopicSuggestion> = Vec::new();
     for page in &engine.index.pages {
+        if is_index_or_toc_page(page) {
+            continue;
+        }
         let (score, matched_terms) = score_page(page, query, &query_tokens);
         if score >= 6 {
             ranked.push(TopicSuggestion {
@@ -551,6 +560,13 @@ mod tests {
             "Expected 'schematic' as top result for natural-language prompt, got: {:?}",
             hits
         );
+        assert!(
+            !hits
+                .iter()
+                .any(|h| h.id.eq_ignore_ascii_case("summary") || h.id.eq_ignore_ascii_case("readme")),
+            "TOC/index pages (SUMMARY/readme) must not appear in search results: {:?}",
+            hits
+        );
     }
 
     #[test]
@@ -577,6 +593,14 @@ mod tests {
                 "Task query '{}' should rank '{}' near top, got: {:?}",
                 phrase,
                 expected_id,
+                hits
+            );
+            assert!(
+                !hits
+                    .iter()
+                    .any(|h| h.id.eq_ignore_ascii_case("summary") || h.id.eq_ignore_ascii_case("readme")),
+                "Task query '{}' must not return TOC/index pages: {:?}",
+                phrase,
                 hits
             );
         }

@@ -2175,3 +2175,52 @@ exit 0
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// Issue #28: Exclude mdBook index/TOC pages (`SUMMARY`, `readme`) from task search
+/// and unknown-topic fallback suggestions while keeping exact `kinema guide` behavior unchanged.
+#[test]
+fn test_issue28_guide_search_excludes_toc_pages() {
+    let root = get_workspace_root();
+
+    // 1. Unknown-topic fallback for schematic prompt must NOT suggest SUMMARY or readme
+    let fb = kinema_in(root)
+        .args(["guide", "show me a schematic of this project", "--json"])
+        .output()
+        .unwrap();
+    assert!(!fb.status.success());
+    let fb_json: serde_json::Value =
+        serde_json::from_str(&String::from_utf8_lossy(&fb.stdout)).unwrap();
+    let suggestions = fb_json["suggestions"].as_array().unwrap();
+    assert_eq!(suggestions[0]["id"], "schematic");
+    assert!(
+        !suggestions.iter().any(|s| {
+            let id = s["id"].as_str().unwrap_or("");
+            id.eq_ignore_ascii_case("summary") || id.eq_ignore_ascii_case("readme")
+        }),
+        "fallback suggestions must exclude SUMMARY/readme: {:?}",
+        suggestions
+    );
+
+    // 2. Explicit --search for renaming prompt must NOT return readme or SUMMARY
+    let search = kinema_in(root)
+        .args(["guide", "--search", "--json", "preserve tracks when renaming"])
+        .output()
+        .unwrap();
+    assert!(search.status.success());
+    let search_json: serde_json::Value =
+        serde_json::from_str(&String::from_utf8_lossy(&search.stdout)).unwrap();
+    let matches = search_json["matches"].as_array().unwrap();
+    assert!(matches.iter().take(2).any(|m| m["id"] == "identity"));
+    assert!(
+        !matches.iter().any(|m| {
+            let id = m["id"].as_str().unwrap_or("");
+            id.eq_ignore_ascii_case("summary") || id.eq_ignore_ascii_case("readme")
+        }),
+        "search matches must exclude SUMMARY/readme: {:?}",
+        matches
+    );
+
+    // 3. Exact `kinema guide` behavior remains unchanged
+    let guide_idx = kinema_in(root).args(["guide", "--plain"]).output().unwrap();
+    assert!(guide_idx.status.success());
+}
