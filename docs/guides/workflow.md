@@ -2,7 +2,7 @@
 id: workflow
 title: End-to-End PCB Design & Verification Workflow
 aliases: [stages, process, steps, sync]
-summary: The 7-stage operational workflow from requirements and headless KiCad board sync to verification and manufacturing sign-off.
+summary: The 7-stage operational workflow from requirements, schematic SVG rendering, and headless KiCad board sync to verification and manufacturing sign-off.
 category: guide
 ---
 
@@ -29,22 +29,16 @@ Kinema completely bypasses schematic capture: your Verilog description in `src/`
   kinema check --stage lint
   ```
 
-## Stage 3: Visual Review
-- Generate netlist graph and render with `netlistsvg` (hierarchical with analog R/C/L/D and `vcc`/`gnd` symbols by default):
+## Stage 3: Visual Schematic Review (SVG)
+- Generate schematic JSON with `kinema graph` and render SVG diagrams using the external `netlistsvg` tool (see [Schematic Diagram & SVG Generation](schematic.md) for per-module and flat views):
   ```bash
   kinema graph > target/graph.json
   netlistsvg target/graph.json -o target/schematic.svg --skin analog.svg
   ```
-- For multi-module boards, emit one JSON sheet per module into a directory:
-  ```bash
-  kinema graph --out-dir target/graph
-  for f in target/graph/*.json; do netlistsvg "$f" -o "${f%.json}.svg" --skin analog.svg; done
-  ```
-- Use `--module <name>` (or `kinema graph src/<module>.v`) for a single sub-module sheet, `--flat` for a flattened view, or `--no-power-symbols` to keep power/ground nets as continuous wires.
 - **Human Gate**: Present the schematic SVG and bill of materials (BOM) to the human user for visual confirmation.
 
 ## Stage 4: Board & Design Rules Synchronization
-- Generate `.kicad_pro` netclasses and `.kicad_dru` custom rules (see [Physical Design Rules](constraints.md)):
+- Generate `.kicad_pro` netclasses and `.kicad_dru` custom rules (including length, skew, and differential pair rules; see [Physical Design Rules](constraints.md)):
   ```bash
   kinema rules
   ```
@@ -68,17 +62,17 @@ Kinema completely bypasses schematic capture: your Verilog description in `src/`
   ```bash
   kinema ir --json
   ```
-- Place fixed connectors first, ICs second, bypass capacitors next to power pins third, and passives last.
-- Route tracks respecting `width` constraints.
+- Place fixed connectors first, ICs second, bypass capacitors next to power pins third (respecting any `(* nearby = "<dist>" *)` limits), and passives last.
+- Route tracks respecting `width`, `[rules.length.*]`, `[rules.skew.*]`, and `[rules.diffpair.*]` constraints.
 
 ## Stage 6: Unified Verification
-Run verification across lint, pad-to-net equivalence, and physical DRC:
+Run verification across formatting, lint, pad-to-net equivalence, physical constraints, and KiCad DRC:
 ```bash
 kinema check --strict
 ```
-- If syntax/lint fails: fix `.v`.
-- If equivalence fails (`net-partition-mismatch`): re-export netlist and re-import into KiCad.
-- If physical DRC fails: adjust copper routing in KiCad PCB Editor.
+- If syntax/lint fails: fix `.v` (or rule definitions in `kinema.toml`).
+- If equivalence fails (`net-partition-mismatch`, `component-missing`, etc.): run `kinema sync` (or re-import `board.net`).
+- If physical checks fail (`nearby-distance`, `length-exceeded`, `skew-exceeded`, `diffpair-mismatch`) or KiCad DRC fails: adjust placement or copper routing on `board.kicad_pcb`.
 
 ## Stage 7: Manufacturing Deliverables
 Once `kinema check --strict` passes with 0 errors:
@@ -89,6 +83,9 @@ kicad-cli pcb export pos --format csv -o build/cpl.csv board.kicad_pcb
 ```
 
 See also:
+- [Schematic Diagram & SVG Generation](schematic.md)
+- [Physical Design Rules: Length, Skew, and Differential Pairs](constraints.md)
+- [Connection Model, Nearby Pattern, and Decoupling](connection.md)
 - [Core Design Principles](../guides/principles.md)
 - [Language Syntax & Attributes](../guides/syntax.md)
 - [Component Identity & Refactoring](../guides/identity.md)

@@ -61,5 +61,6 @@ R #(.value("10k")) R_TEST (.A(VCC), .B(TP1));
 See also:
 - [Connection Model & Decoupling](../guides/connection.md)
 - [Physical Design Rules: Length, Skew, and Differential Pairs](../guides/constraints.md)
+- [Schematic Diagram & SVG Generation](../guides/schematic.md)
 - [Component Identity & Refactoring](../guides/identity.md)
 - [Design Workflow](../guides/workflow.md)

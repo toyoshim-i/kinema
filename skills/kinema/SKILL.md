@@ -18,8 +18,9 @@ Run `kinema guide` to browse available documentation and topics.
 - **identity**: How to preserve PCB footprint placement and tracks when renaming or renumbering components. (`kinema guide identity`)
 - **mcp**: How to register kinema as a Model Context Protocol (MCP) server for AI coding agents. (`kinema guide mcp`)
 - **principles**: Ground truth commitments, verification sign-off, and review checkpoints. (`kinema guide principles`)
+- **schematic**: Generate schematic diagram JSON with kinema graph and render SVG schematics with the external netlistsvg tool (hierarchical, per-module, and flat views). (`kinema guide schematic`)
 - **syntax**: The strict structural Verilog subset and essential attributes for components and nets. (`kinema guide syntax`)
-- **workflow**: The 7-stage operational workflow from requirements and headless KiCad board sync to verification and manufacturing sign-off. (`kinema guide workflow`)
+- **workflow**: The 7-stage operational workflow from requirements, schematic SVG rendering, and headless KiCad board sync to verification and manufacturing sign-off. (`kinema guide workflow`)
 
 ### Diagnostics & Rules
 - **board-missing**: Required KiCad board file (.kicad_pcb) was not specified or not found. (`kinema explain board-missing`)

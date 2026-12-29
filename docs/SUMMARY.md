@@ -11,6 +11,7 @@
 - [Component Identity & Refactoring](guides/identity.md)
 - [Model Context Protocol (MCP) Integration & Setup](guides/mcp.md)
 - [Core Design Principles & Operating Guidelines](guides/principles.md)
+- [Schematic Diagram & SVG Generation (kinema graph)](guides/schematic.md)
 - [Language Syntax, Grammar & Essential Attributes](guides/syntax.md)
 - [End-to-End PCB Design & Verification Workflow](guides/workflow.md)
 

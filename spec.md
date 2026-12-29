@@ -409,5 +409,7 @@ Verifies that the `.kicad_pcb` layout's pad-to-net assignments and pad equivalen
 | `netlist` | `kinema netlist [-o <OUT>] [FILES]...` | Generates KiCad S-expression netlist (`.net`). |
 | `sync` | `kinema sync [--board <PCB>] [--dry-run] [--json] [FILES]...` | Synchronizes a `.kicad_pcb` board headlessly from elaborated IR, preserving placement, rotation, tracks, zones, and graphics. |
 | `rules` | `kinema rules` | Generates `.kicad_pro` netclasses and `.kicad_dru` custom rules (width, length, skew, diffpair). |
-| `graph` | `kinema graph [FILES]...` | Generates Yosys-compatible JSON for schematic rendering with `netlistsvg`. |
+| `graph` | `kinema graph [FILES]...` | Generates schematic diagram JSON (Yosys-compatible; render to SVG with external `netlistsvg`). |
 | `gen-leaf` | `kinema gen-leaf <NAME> [-p <PREFIX>] [-f <FOOTPRINT>]` | Drafts a new leaf module template. |
+| `guide` | `kinema guide [TOPIC\|QUERY]... [--search] [--json] [--plain]` | Browses guides, searches topics by task/command name, and suggests relevant topics on unknown queries. |
+| `explain` | `kinema explain <CODE> [--json] [--plain]` | Explains a diagnostic rule code and its remediation. |

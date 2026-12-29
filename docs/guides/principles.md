@@ -39,12 +39,17 @@ Review and confirm requirements at two critical checkpoints:
 ## 5. Self-Documenting Knowledge Retrieval
 Never guess syntax, attribute names, or error meanings. Retrieve authoritative guidance on-demand:
 - Run `kinema guide` to browse available architectural topics.
+- Run `kinema guide --search "<task>"` to find guides by task phrase or command name (offline).
 - Run `kinema guide syntax` to view the structural Verilog grammar and attributes table.
+- Run `kinema guide schematic` to learn how to render SVG schematics with `kinema graph` and `netlistsvg`.
+- Run `kinema guide constraints` to configure length, skew, and differential pair rules.
 - Run `kinema guide workflow` to review the end-to-end design and verification stages.
 - Run `kinema explain <CODE>` to view root causes and concrete code remediation for any diagnostic code.
 
 See also:
 - [Design Workflow](../guides/workflow.md)
+- [Schematic Diagram & SVG Generation](../guides/schematic.md)
+- [Physical Design Rules: Length, Skew, and Differential Pairs](../guides/constraints.md)
 - [Language Syntax & Attributes](../guides/syntax.md)
 - [Component Identity & Refactoring](../guides/identity.md)
 - [Connection Model & Decoupling](../guides/connection.md)

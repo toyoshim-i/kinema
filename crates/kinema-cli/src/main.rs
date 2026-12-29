@@ -13,9 +13,9 @@ use commands::CommandResult;
     name = "kinema",
     version,
     about = "Circuit Description Language & KiCad Equivalence Verification Tool",
-    after_help = "Learn more:\n  Run 'kinema guide' to browse design workflows, syntax, and principles.\n  Run 'kinema explain <CODE>' for diagnostic remediation.\n  Run 'kinema mcp' to launch as an MCP server for AI coding agents."
+    after_help = "Learn more:\n  Run 'kinema guide' to browse design workflows, schematic SVG generation, rules, and sync.\n  Run 'kinema guide --search \"<task>\"' to search topics by task or command name.\n  Run 'kinema explain <CODE>' for diagnostic remediation.\n  Run 'kinema mcp' to launch as an MCP server for AI coding agents."
 )]
-struct Cli {
+pub(crate) struct Cli {
     #[command(subcommand)]
     command: Commands,
 }
@@ -77,7 +77,7 @@ pub enum Commands {
         #[arg(default_value = "")]
         files: Vec<String>,
     },
-    /// Generate yosys-compatible JSON for netlistsvg
+    /// Generate schematic diagram JSON (Yosys-compatible; render to SVG with external netlistsvg)
     Graph {
         #[arg(long, default_value_t = true)]
         json: bool,
@@ -130,10 +130,13 @@ pub enum Commands {
         #[arg(short, long)]
         footprint: Option<String>,
     },
-    /// View guides, best practices, and documentation topic index
+    /// View guides, best practices, documentation topic index, or search by task/command
     Guide {
-        /// Topic to view (e.g. 'identity', 'connection'). If omitted, prints topic index.
-        topic: Option<String>,
+        /// Topic ID, alias, or task/command search phrase (e.g. 'identity', 'schematic', 'generate schematic'). If omitted, prints topic index.
+        topic: Vec<String>,
+        /// Search documentation topics by task phrase or command name and return ranked matches
+        #[arg(short, long)]
+        search: bool,
         /// Output formatted as JSON
         #[arg(long)]
         json: bool,
@@ -239,7 +242,12 @@ fn execute_command(command: Commands, default_mode: Option<agent_man::RenderMode
             prefix,
             footprint,
         } => commands::gen_leaf::run_gen_leaf(&name, prefix.as_deref(), footprint.as_deref()),
-        Commands::Guide { topic, json, plain } => {
+        Commands::Guide {
+            topic,
+            search,
+            json,
+            plain,
+        } => {
             let doc_engine = doc::build_doc_engine();
             let mode = if json {
                 agent_man::RenderMode::Json
@@ -249,10 +257,100 @@ fn execute_command(command: Commands, default_mode: Option<agent_man::RenderMode
                 agent_man::RenderMode::Terminal
             };
 
-            match doc_engine.guide(topic.as_deref(), mode) {
-                Ok(content) => CommandResult::success(content),
-                Err(e) => CommandResult::error(format!("{}\n", e)),
+            let joined = topic.join(" ");
+            let query = joined.trim();
+
+            if search {
+                if query.is_empty() {
+                    if json {
+                        let data = doc::render_topic_index_json(&doc_engine);
+                        let out = format!(
+                            "{}\n",
+                            serde_json::to_string_pretty(&data).unwrap_or_default()
+                        );
+                        return CommandResult {
+                            stdout: out,
+                            stderr: String::new(),
+                            success: true,
+                            data: Some(data),
+                        };
+                    }
+                    return match doc_engine.guide(None, mode) {
+                        Ok(content) => CommandResult::success(content),
+                        Err(e) => CommandResult::error(format!("{}\n", e)),
+                    };
+                }
+
+                let matches = doc::search_topics(&doc_engine, query, 5);
+                if json {
+                    let payload = serde_json::json!({
+                        "query": query,
+                        "matches": matches,
+                    });
+                    let out = format!(
+                        "{}\n",
+                        serde_json::to_string_pretty(&payload).unwrap_or_default()
+                    );
+                    return CommandResult {
+                        stdout: out,
+                        stderr: String::new(),
+                        success: true,
+                        data: Some(payload),
+                    };
+                }
+                let text = doc::render_suggestions_text(query, &matches, false, mode);
+                return CommandResult::success(text);
             }
+
+            if query.is_empty() {
+                if json {
+                    let data = doc::render_topic_index_json(&doc_engine);
+                    let out = format!(
+                        "{}\n",
+                        serde_json::to_string_pretty(&data).unwrap_or_default()
+                    );
+                    return CommandResult {
+                        stdout: out,
+                        stderr: String::new(),
+                        success: true,
+                        data: Some(data),
+                    };
+                }
+                return match doc_engine.guide(None, mode) {
+                    Ok(content) => CommandResult::success(content),
+                    Err(e) => CommandResult::error(format!("{}\n", e)),
+                };
+            }
+
+            // 1. Keep exact topic / alias matches stable
+            if let Some(page) = doc_engine.lookup_exact(query) {
+                return match doc_engine.guide(Some(&page.id), mode) {
+                    Ok(content) => CommandResult::success(content),
+                    Err(e) => CommandResult::error(format!("{}\n", e)),
+                };
+            }
+
+            // 2. Unknown topic: return ranked suggestions (machine-readable in --json mode)
+            let suggestions = doc::search_topics(&doc_engine, query, 5);
+            if json {
+                let payload = serde_json::json!({
+                    "found": false,
+                    "query": query,
+                    "suggestions": suggestions,
+                });
+                let out = format!(
+                    "{}\n",
+                    serde_json::to_string_pretty(&payload).unwrap_or_default()
+                );
+                return CommandResult {
+                    stdout: out,
+                    stderr: String::new(),
+                    success: false,
+                    data: Some(payload),
+                };
+            }
+            let text = doc::render_suggestions_text(query, &suggestions, true, mode);
+            CommandResult::error(text)
         }
         Commands::Explain { code, json, plain } => {
             let doc_engine = doc::build_doc_engine();
@@ -299,7 +397,7 @@ fn run_mcp() -> ExitCode {
             "ir" => tool.see_page = Some("syntax".into()),
             "netlist" => tool.see_page = Some("workflow".into()),
             "rules" => tool.see_page = Some("constraints".into()),
-            "graph" => tool.see_page = Some("workflow".into()),
+            "graph" => tool.see_page = Some("schematic".into()),
             "sync" => tool.see_page = Some("workflow".into()),
             "gen-leaf" => tool.see_page = Some("syntax".into()),
             _ => {}
