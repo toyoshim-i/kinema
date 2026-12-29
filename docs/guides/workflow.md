@@ -57,6 +57,11 @@ Kinema completely bypasses schematic capture: your Verilog description in `src/`
   ```
   In KiCad PCB Editor: **File → Import → Netlist...**, select `board.net`, choose **Match by: Timestamp / UUID**, click **Update PCB**, and save `board.kicad_pcb`.
 
+### Footprint Attributes for Bare-Copper Netlist Pads
+When modeling bare-copper PCB features as Kinema leaf modules so their nets are checked and routed (for example, SMD SWD test pads, edge-connector fingers, or net-ties) while excluding them from BOM and pick-and-place CPL exports:
+- Use `(attr smd exclude_from_pos_files exclude_from_bom)` — **not** `board_only` — on footprints declared in Kinema that must participate in `kinema check --strict` board equivalence.
+- KiCad's `board_only` attribute marks mechanical-only items absent from the schematic/netlist (mounting holes, fiducials, logos). Setting `board_only` on a Kinema component causes board equivalence to skip it and report [`component-missing`](../rules/component-missing.md).
+
 ## Stage 5: Placement & Routing
 - Inspect components, net connectivity, and proximity groupings:
   ```bash
