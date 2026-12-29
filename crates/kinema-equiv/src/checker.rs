@@ -16,13 +16,29 @@ pub fn check_equivalence_with_rules(
 ) -> LintReport {
     let mut diags = Vec::new();
 
-    // Map PCB footprints by UUID / tstamp and by ref
+    // Map PCB footprints by UUID / tstamp and by ref (and keep board_only footprints for hints)
     let mut pcb_by_tstamp: HashMap<String, &PcbFootprint> = HashMap::new();
     let mut pcb_by_ref: HashMap<String, &PcbFootprint> = HashMap::new();
+    let mut board_only_by_tstamp: HashMap<String, &PcbFootprint> = HashMap::new();
+    let mut board_only_by_ref: HashMap<String, &PcbFootprint> = HashMap::new();
     let mut matched_pcb_fps: HashSet<String> = HashSet::new();
 
     for fp in &board.footprints {
         if fp.board_only {
+            if !fp.tstamp.is_empty() {
+                board_only_by_tstamp.entry(fp.tstamp.clone()).or_insert(fp);
+            }
+            if let Some(path) = &fp.path {
+                let normalized = path.trim_start_matches('/');
+                if !normalized.is_empty() {
+                    board_only_by_tstamp
+                        .entry(normalized.to_string())
+                        .or_insert(fp);
+                }
+            }
+            if !fp.refdes.is_empty() {
+                board_only_by_ref.entry(fp.refdes.clone()).or_insert(fp);
+            }
             continue;
         }
         pcb_by_tstamp.insert(fp.tstamp.clone(), fp);
@@ -64,6 +80,47 @@ pub fn check_equivalence_with_rules(
             });
             Some(*fp)
         } else {
+            let board_only_fp = (!comp.uuid.is_empty())
+                .then(|| board_only_by_tstamp.get(&comp.uuid))
+                .flatten()
+                .or_else(|| {
+                    (!comp.identity_key.is_empty())
+                        .then(|| board_only_by_tstamp.get(&comp.identity_key))
+                        .flatten()
+                })
+                .or_else(|| {
+                    (!comp.refdes.is_empty())
+                        .then(|| board_only_by_ref.get(&comp.refdes))
+                        .flatten()
+                })
+                .copied();
+
+            let (message, fix) = if let Some(bo_fp) = board_only_fp {
+                let bo_ref = if bo_fp.refdes.is_empty() {
+                    comp.refdes.as_str()
+                } else {
+                    bo_fp.refdes.as_str()
+                };
+                (
+                    format!(
+                        "Component '{}' ({}) in circuit description does not exist on PCB (hint: footprint '{}' is present on the board but marked 'board_only'; remove 'board_only' if it belongs to the netlist)",
+                        comp.refdes, comp.path, bo_ref
+                    ),
+                    Some(format!(
+                        "Remove 'board_only' from footprint '{}' (for bare-copper netlist pads, use `(attr smd exclude_from_pos_files exclude_from_bom)`) if it belongs to the netlist",
+                        bo_ref
+                    )),
+                )
+            } else {
+                (
+                    format!(
+                        "Component '{}' ({}) in circuit description does not exist on PCB",
+                        comp.refdes, comp.path
+                    ),
+                    Some("Re-import netlist into KiCad and place components".into()),
+                )
+            };
+
             diags.push(Diagnostic {
                 stage: "equiv".into(),
                 code: codes::COMPONENT_MISSING.into(),
@@ -80,8 +137,8 @@ pub fn check_equivalence_with_rules(
                 related: vec![],
                 expected: None,
                 actual: None,
-                fix: Some("Re-import netlist into KiCad and place components".into()),
-                message: format!("Component '{}' ({}) in circuit description does not exist on PCB", comp.refdes, comp.path),
+                fix,
+                message,
             });
             None
         };

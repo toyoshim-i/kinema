@@ -143,7 +143,7 @@ mod tests {
     #[test]
     fn test_equiv_component_missing() {
         let ir = sample_ir();
-        // PCB is missing R1
+        // PCB is missing R1; an unrelated board_only mounting hole must not trigger the hint
         let pcb_content = r#"
 (kicad_pcb (version 20240108) (generator "test")
   (net 1 "DIS")
@@ -152,12 +152,103 @@ mod tests {
     (property "Reference" "U1")
     (pad "7" smd rect (net 1 "DIS"))
   )
+  (footprint "MountingHole:MH_3.2mm"
+    (tstamp "mh-uuid")
+    (attr board_only)
+    (property "Reference" "H1")
+  )
 )
 "#;
         let board = parse_kicad_pcb(pcb_content).expect("parse pcb");
         let report = check_equivalence(&ir, &board);
         assert!(!report.ok);
-        assert!(report.diagnostics.iter().any(|d| d.code == "component-missing"));
+        let diag = report
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "component-missing")
+            .expect("expected component-missing");
+        assert!(
+            !diag.message.contains("board_only"),
+            "unrelated board_only footprint must not trigger hint: {}",
+            diag.message
+        );
+    }
+
+    #[test]
+    fn test_equiv_component_missing_board_only_hint() {
+        let ir = sample_ir();
+
+        // 1. Matched by UUID / tstamp (even when board refdes differs)
+        let pcb_by_uuid = r#"
+(kicad_pcb (version 20260206) (generator "test")
+  (footprint "Package_SO:SOIC-8_3.9x4.9mm_P1.27mm"
+    (tstamp "a3f9-uuid")
+    (property "Reference" "U1")
+    (property "Value" "NE555DR")
+    (property "mpn" "NE555DR")
+    (pad "7" smd rect (net "DIS"))
+  )
+  (footprint "Custom:SWD_Pads_3x1_P2.54mm"
+    (tstamp "r1-uuid")
+    (attr smd board_only exclude_from_pos_files exclude_from_bom)
+    (property "Reference" "TP2")
+    (pad "2" smd rect (net "DIS"))
+  )
+)
+"#;
+        let board_uuid = parse_kicad_pcb(pcb_by_uuid).expect("parse pcb");
+        let report_uuid = check_equivalence(&ir, &board_uuid);
+        let diag_uuid = report_uuid
+            .diagnostics
+            .iter()
+            .find(|d| d.code == codes::COMPONENT_MISSING)
+            .expect("expected component-missing");
+        assert!(
+            diag_uuid.message.contains("TP2") && diag_uuid.message.contains("board_only"),
+            "expected board_only hint referencing TP2, got: {}",
+            diag_uuid.message
+        );
+        assert!(
+            diag_uuid
+                .fix
+                .as_deref()
+                .is_some_and(|f| f.contains("exclude_from_pos_files exclude_from_bom")),
+            "expected fix to mention bare-copper attributes, got: {:?}",
+            diag_uuid.fix
+        );
+
+        // 2. Matched by identity_key via (path "/...")
+        let pcb_by_path = pcb_by_uuid
+            .replace("(tstamp \"r1-uuid\")", "(tstamp \"different-uuid\")\n    (path \"/r1-key\")");
+        let board_path = parse_kicad_pcb(&pcb_by_path).expect("parse pcb");
+        let report_path = check_equivalence(&ir, &board_path);
+        let diag_path = report_path
+            .diagnostics
+            .iter()
+            .find(|d| d.code == codes::COMPONENT_MISSING)
+            .expect("expected component-missing");
+        assert!(
+            diag_path.message.contains("TP2") && diag_path.message.contains("board_only"),
+            "expected board_only hint via path match, got: {}",
+            diag_path.message
+        );
+
+        // 3. Matched by reference designator when UUID differs
+        let pcb_by_ref = pcb_by_uuid
+            .replace("(tstamp \"r1-uuid\")", "(tstamp \"different-uuid\")")
+            .replace("(property \"Reference\" \"TP2\")", "(property \"Reference\" \"R1\")");
+        let board_ref = parse_kicad_pcb(&pcb_by_ref).expect("parse pcb");
+        let report_ref = check_equivalence(&ir, &board_ref);
+        let diag_ref = report_ref
+            .diagnostics
+            .iter()
+            .find(|d| d.code == codes::COMPONENT_MISSING)
+            .expect("expected component-missing");
+        assert!(
+            diag_ref.message.contains("footprint 'R1'") && diag_ref.message.contains("board_only"),
+            "expected board_only hint via refdes match, got: {}",
+            diag_ref.message
+        );
     }
 
     #[test]
