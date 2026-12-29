@@ -96,6 +96,32 @@ pub enum Commands {
         #[arg(default_value = "")]
         files: Vec<String>,
     },
+    /// Synchronize a KiCad PCB board file headlessly from the elaborated circuit design
+    Sync {
+        /// Explicit path to target .kicad_pcb file (defaults to configured board in kinema.toml)
+        #[arg(short, long)]
+        board: Option<PathBuf>,
+        /// Preview additions, replacements, updates, removals, and stale connections without writing
+        #[arg(long, alias = "preview")]
+        dry_run: bool,
+        /// Output sync plan and diagnostics as JSON
+        #[arg(long)]
+        json: bool,
+        /// Explicit path to KiCad configuration directory containing fp-lib-table and kicad_common.json
+        #[arg(long)]
+        kicad_config_dir: Option<PathBuf>,
+        /// Explicit path to KiCad footprint library directory
+        #[arg(long, alias = "footprint-dir")]
+        kicad_footprint_dir: Option<PathBuf>,
+        /// Explicit path to fp-lib-table file
+        #[arg(long)]
+        fp_lib_table: Option<PathBuf>,
+        /// Additional search directories for footprint libraries
+        #[arg(short = 'I', long = "search-path")]
+        search_paths: Vec<PathBuf>,
+        #[arg(default_value = "")]
+        files: Vec<String>,
+    },
     /// Draft leaf module template from symbol name or component name
     GenLeaf {
         name: String,
@@ -186,6 +212,28 @@ fn execute_command(command: Commands, default_mode: Option<agent_man::RenderMode
                 power_symbols: !no_power_symbols,
             },
         ),
+        Commands::Sync {
+            board,
+            dry_run,
+            json,
+            kicad_config_dir,
+            kicad_footprint_dir,
+            fp_lib_table,
+            search_paths,
+            files,
+        } => {
+            let args = commands::sync::SyncArgs {
+                board,
+                dry_run,
+                json,
+                kicad_config_dir,
+                kicad_footprint_dir,
+                fp_lib_table,
+                search_paths,
+                files,
+            };
+            commands::sync::run_sync(&args)
+        }
         Commands::GenLeaf {
             name,
             prefix,
@@ -250,8 +298,9 @@ fn run_mcp() -> ExitCode {
             "fmt" => tool.see_page = Some("syntax".into()),
             "ir" => tool.see_page = Some("syntax".into()),
             "netlist" => tool.see_page = Some("workflow".into()),
-            "rules" => tool.see_page = Some("syntax".into()),
+            "rules" => tool.see_page = Some("constraints".into()),
             "graph" => tool.see_page = Some("workflow".into()),
+            "sync" => tool.see_page = Some("workflow".into()),
             "gen-leaf" => tool.see_page = Some("syntax".into()),
             _ => {}
         }

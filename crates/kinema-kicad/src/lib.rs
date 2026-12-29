@@ -2,6 +2,8 @@ pub mod footprint;
 pub mod netlist;
 pub mod pcb_parser;
 pub mod rules_gen;
+pub mod sexpr;
+pub mod sync;
 
 pub use footprint::{
     parse_kicad_mod, FootprintInfo, FootprintResolveError, FootprintResolver, FootprintResolverOptions,
@@ -17,6 +19,10 @@ pub use rules_gen::{
     merge_kicad_pro_with_config, merge_kicad_pro_with_rules, parse_strict_length_mm,
     resolve_physical_rules, ResolvedDiffPairRule, ResolvedLengthRule, ResolvedPhysicalRules,
     ResolvedSkewRule, RuleValidationError,
+};
+pub use sync::{
+    format_sync_plan_text, sync_board, StaleConnection, SyncComponentChange, SyncErrorItem,
+    SyncOutput, SyncPlan,
 };
 
 #[cfg(test)]
@@ -575,6 +581,23 @@ mod tests {
     }
 
     #[test]
+    fn test_sexpr_roundtrip_escapes_utf8_and_errors() {
+        let src = r#"(kicad_pcb (version 20241229) (generator "kinema \"test\"")
+  (net 1 "電源_3.3V")
+  (property "Note" "line1\nline2\\end")
+)"#;
+        let parsed = sexpr::parse_sexpr(src).expect("parse valid sexpr");
+        let formatted = sexpr::format_sexpr(&parsed);
+        let reparsed = sexpr::parse_sexpr(&formatted).expect("reparse formatted sexpr");
+        assert_eq!(parsed, reparsed, "sexpr round-trip must preserve AST identically");
+
+        assert!(sexpr::parse_sexpr("(kicad_pcb (unclosed)").is_err());
+        assert!(sexpr::parse_sexpr("(kicad_pcb \"unterminated)").is_err());
+        assert!(sexpr::parse_sexpr("(kicad_pcb) trailing").is_err());
+        assert!(sexpr::parse_sexpr(")").is_err());
+    }
+
+    #[test]
     fn test_pcb_arc_length_and_kicad_rotation_transform() {
         // Quarter circle of radius 10 centered at (0, 0): length = 5 * pi
         let quarter = PcbArc {
@@ -811,5 +834,311 @@ mod tests {
         assert!(joined.contains("UNKNOWN_PAIR"), "missing unknown diffpair: {}", joined);
         assert!(joined.contains("min_width") && joined.contains("min_gap"), "missing inverted bounds: {}", joined);
         assert!(joined.contains("must specify at least one"), "missing empty diffpair constraints: {}", joined);
+    }
+
+    #[test]
+    fn test_sync_board_in_place_updates_bcu_flip_net_codes_and_named_style() {
+        let temp_dir = std::env::temp_dir().join(format!("kinema_sync_unit_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(temp_dir.join("lib.pretty")).unwrap();
+        std::fs::write(
+            temp_dir.join("lib.pretty/PKG_NEW.kicad_mod"),
+            r#"(footprint "PKG_NEW"
+  (version 20241229)
+  (layer "F.Cu")
+  (pad "1" smd rect (at -1 2) (size 0.5 0.5) (layers "F.Cu" "F.Paste" "F.Mask"))
+  (pad "2" smd rect (at 1 -2) (size 0.5 0.5) (layers "F.Cu" "F.Paste" "F.Mask"))
+  (pad "" np_thru_hole circle (at 0 0) (size 1 1) (drill 0.8) (layers "*.Cu"))
+)
+"#,
+        )
+        .unwrap();
+
+        let resolver = FootprintResolver::new(None, vec![temp_dir.clone()]);
+
+        let ir = FlatNetlistIR {
+            top_module: "top".into(),
+            components: vec![
+                // R1: in-place update (renumbered from R_OLD, legacy fp_text, dnp cleared, mpn removed, pad 2 net changed)
+                FlatComponent {
+                    path: "R1".into(),
+                    module_name: "R".into(),
+                    identity_key: "u-r1".into(),
+                    uuid: "u-r1".into(),
+                    refdes: "R1".into(),
+                    prefix: "R".into(),
+                    footprint: "lib:PKG_OLD".into(),
+                    mpn: None,
+                    value: Some("4.7k".into()),
+                    dnp: false,
+                    properties: Default::default(),
+                    pads: vec![
+                        ComponentPad {
+                            component_path: "R1".into(),
+                            component_ref: "R1".into(),
+                            pad_number: "1".into(),
+                            port_name: "A".into(),
+                            etype: "passive".into(),
+                            decouple_required: false,
+                        },
+                        ComponentPad {
+                            component_path: "R1".into(),
+                            component_ref: "R1".into(),
+                            pad_number: "2".into(),
+                            port_name: "B".into(),
+                            etype: "passive".into(),
+                            decouple_required: false,
+                        },
+                    ],
+                },
+                // R2: B.Cu rotated footprint replacement (PKG_OLD -> PKG_NEW)
+                FlatComponent {
+                    path: "R2".into(),
+                    module_name: "R".into(),
+                    identity_key: "u-r2".into(),
+                    uuid: "u-r2".into(),
+                    refdes: "R2".into(),
+                    prefix: "R".into(),
+                    footprint: "lib:PKG_NEW".into(),
+                    mpn: Some("NEW-MPN".into()),
+                    value: Some("1k".into()),
+                    dnp: true,
+                    properties: Default::default(),
+                    pads: vec![
+                        ComponentPad {
+                            component_path: "R2".into(),
+                            component_ref: "R2".into(),
+                            pad_number: "1".into(),
+                            port_name: "A".into(),
+                            etype: "passive".into(),
+                            decouple_required: false,
+                        },
+                        ComponentPad {
+                            component_path: "R2".into(),
+                            component_ref: "R2".into(),
+                            pad_number: "2".into(),
+                            port_name: "B".into(),
+                            etype: "passive".into(),
+                            decouple_required: false,
+                        },
+                    ],
+                },
+                // R3: adopted from untracked footprint (no tstamp/path)
+                FlatComponent {
+                    path: "R3".into(),
+                    module_name: "R".into(),
+                    identity_key: "u-r3".into(),
+                    uuid: "u-r3".into(),
+                    refdes: "R3".into(),
+                    prefix: "R".into(),
+                    footprint: "lib:PKG_OLD".into(),
+                    mpn: None,
+                    value: Some("100".into()),
+                    dnp: false,
+                    properties: Default::default(),
+                    pads: vec![
+                        ComponentPad {
+                            component_path: "R3".into(),
+                            component_ref: "R3".into(),
+                            pad_number: "1".into(),
+                            port_name: "A".into(),
+                            etype: "passive".into(),
+                            decouple_required: false,
+                        },
+                    ],
+                },
+            ],
+            nets: vec![
+                FlatNet {
+                    name: "VCC".into(),
+                    pads: vec![
+                        ComponentPad {
+                            component_path: "R1".into(),
+                            component_ref: "R1".into(),
+                            pad_number: "1".into(),
+                            port_name: "A".into(),
+                            etype: "passive".into(),
+                            decouple_required: false,
+                        },
+                        ComponentPad {
+                            component_path: "R2".into(),
+                            component_ref: "R2".into(),
+                            pad_number: "1".into(),
+                            port_name: "A".into(),
+                            etype: "passive".into(),
+                            decouple_required: false,
+                        },
+                    ],
+                    width: None,
+                    current: None,
+                    netclass: None,
+                    diffpair: None,
+                },
+                FlatNet {
+                    name: "NEW_NET".into(),
+                    pads: vec![
+                        ComponentPad {
+                            component_path: "R1".into(),
+                            component_ref: "R1".into(),
+                            pad_number: "2".into(),
+                            port_name: "B".into(),
+                            etype: "passive".into(),
+                            decouple_required: false,
+                        },
+                        ComponentPad {
+                            component_path: "R3".into(),
+                            component_ref: "R3".into(),
+                            pad_number: "1".into(),
+                            port_name: "A".into(),
+                            etype: "passive".into(),
+                            decouple_required: false,
+                        },
+                    ],
+                    width: None,
+                    current: None,
+                    netclass: None,
+                    diffpair: None,
+                },
+            ],
+            nearby_groups: vec![],
+            join_nodes: vec![],
+            diffpairs: vec![],
+        };
+
+        // Board has VCC at net code 3 and OLD_REMOVED at net code 2 (with routed track on code 2 and code 3!)
+        let existing_pcb = r#"(kicad_pcb (version 20241229) (generator "pcbnew")
+  (setup (pad_to_mask_clearance 0))
+  (net 0 "")
+  (net 2 "OLD_REMOVED")
+  (net 3 "VCC")
+  (footprint "lib:PKG_OLD" (layer "F.Cu")
+    (tstamp "u-r1")
+    (at 20 30 180)
+    (fp_text reference "R_OLD" (at 0 -1 0) (layer "F.SilkS"))
+    (fp_text value "10k" (at 0 1 0) (layer "F.Fab"))
+    (property "mpn" "OLD-MPN")
+    (property "dnp" "")
+    (attr smd dnp)
+    (pad "1" smd rect (at -1 0) (size 0.5 0.5) (net 3 "VCC"))
+    (pad "2" smd rect (at 1 0) (size 0.5 0.5) (net 2 "OLD_REMOVED"))
+  )
+  (footprint "lib:PKG_OLD" (layer "B.Cu")
+    (tstamp "u-r2")
+    (at 50 60 270)
+    (property "Reference" "R2")
+    (property "Value" "1k")
+    (pad "1" smd rect (at -1 0) (size 0.5 0.5) (net 3 "VCC"))
+    (pad "2" smd rect (at 1 0) (size 0.5 0.5) (net 2 "OLD_REMOVED"))
+  )
+  (footprint "lib:PKG_OLD" (layer "F.Cu")
+    (at 80 90)
+    (property "Reference" "R3")
+    (property "Value" "100")
+    (pad "1" smd rect (at 0 0) (size 0.5 0.5) (net 2 "OLD_REMOVED"))
+  )
+  (segment (start 19 30) (end 10 30) (width 0.2) (layer "F.Cu") (net 2))
+  (segment (start 21 30) (end 30 30) (width 0.2) (layer "F.Cu") (net 3))
+)
+"#;
+
+        let out = sync_board(&ir, Some(existing_pcb), "board.kicad_pcb", &resolver, false);
+        assert!(out.plan.ok(), "sync must succeed: {:?}", out.plan.errors);
+        assert_eq!(out.plan.updated.len(), 2, "R1 and untracked R3 updated in place: {:?}", out.plan.updated);
+        assert_eq!(out.plan.replaced.len(), 1, "R2 replaced: {:?}", out.plan.replaced);
+        assert!(out.plan.stale_connections.iter().any(|s| s.reason == "net-removed" && s.net == "OLD_REMOVED"));
+        assert!(out.plan.stale_connections.iter().any(|s| s.reason == "pad-net-changed" && s.component_ref.as_deref() == Some("R1")));
+
+        let new_text = out.board_content.as_deref().unwrap();
+        let net_codes = sync::list_board_nets(new_text).unwrap();
+        assert_eq!(net_codes.get("VCC"), Some(&3), "surviving net VCC must keep code 3");
+        assert_ne!(net_codes.get("NEW_NET"), Some(&2), "NEW_NET must not reuse code 2 still used by stale copper");
+
+        let parsed = parse_kicad_pcb(new_text).unwrap();
+        let r1 = parsed.footprints.iter().find(|f| f.refdes == "R1").unwrap();
+        assert_eq!(r1.value, "4.7k");
+        assert!(!r1.dnp, "dnp must be cleared from both attr and property");
+        assert_eq!(r1.mpn, None, "mpn must be removed");
+        assert_eq!(r1.x, 20.0);
+        assert_eq!(r1.y, 30.0);
+        assert_eq!(r1.rotation, 180.0);
+
+        let r2 = parsed.footprints.iter().find(|f| f.refdes == "R2").unwrap();
+        assert_eq!(r2.layer, "B.Cu", "replaced B.Cu footprint must remain on B.Cu");
+        assert_eq!(r2.rotation, 270.0, "replaced B.Cu footprint must keep rotation");
+        assert!(r2.dnp, "dnp must be set on R2");
+        assert_eq!(r2.mpn.as_deref(), Some("NEW-MPN"));
+        let r2_p1 = r2.pads.iter().find(|p| p.pad_number == "1").unwrap();
+        assert!(r2_p1.layers.iter().any(|l| l == "B.Cu"), "flipped pad must move to B.Cu: {:?}", r2_p1.layers);
+        assert_eq!(r2_p1.local_y, -2.0, "flipped pad local_y must be mirrored");
+        let r2_mech = r2.pads.iter().find(|p| p.pad_number.is_empty()).unwrap();
+        assert!(r2_mech.net_name.is_empty(), "mechanical np_thru_hole pad must remain unconnected");
+
+        let r3 = parsed.footprints.iter().find(|f| f.refdes == "R3").unwrap();
+        assert_eq!(r3.tstamp, "u-r3", "adopted untracked footprint must receive canonical UUID");
+        assert_eq!(r3.x, 80.0);
+
+        // Second sync on already-synced board must be a clean no-op
+        let out2 = sync_board(&ir, Some(new_text), "board.kicad_pcb", &resolver, false);
+        assert!(out2.plan.ok());
+        assert!(!out2.plan.changed, "second sync must be a no-op: {:?}", out2.plan);
+
+        // Test KiCad 10 NetStyle::Named board sync preserves named format
+        let named_pcb = r#"(kicad_pcb (version 20241001) (generator "kicad_10")
+  (net 0 "")
+  (net "VCC")
+  (footprint "lib:PKG_OLD" (layer "F.Cu")
+    (tstamp "u-r1")
+    (at 10 10)
+    (property "Reference" "R1")
+    (property "Value" "4.7k")
+    (property "Footprint" "lib:PKG_OLD")
+    (pad "1" smd rect (at -1 0) (size 0.5 0.5) (net "VCC"))
+    (pad "2" smd rect (at 1 0) (size 0.5 0.5) (net ""))
+  )
+)
+"#;
+        let named_ir = FlatNetlistIR {
+            top_module: "top".into(),
+            components: vec![ir.components[0].clone()],
+            nets: vec![
+                FlatNet {
+                    name: "VCC".into(),
+                    pads: vec![ir.components[0].pads[0].clone()],
+                    width: None,
+                    current: None,
+                    netclass: None,
+                    diffpair: None,
+                },
+                FlatNet {
+                    name: "NEW_NET".into(),
+                    pads: vec![ir.components[0].pads[1].clone()],
+                    width: None,
+                    current: None,
+                    netclass: None,
+                    diffpair: None,
+                },
+            ],
+            nearby_groups: vec![],
+            join_nodes: vec![],
+            diffpairs: vec![],
+        };
+        let named_out = sync_board(&named_ir, Some(named_pcb), "named.kicad_pcb", &resolver, false);
+        assert!(named_out.plan.ok());
+        let named_text = named_out.board_content.as_deref().unwrap();
+        assert!(named_text.contains("(net \"NEW_NET\")"), "KiCad 10 named net style must be preserved: {}", named_text);
+
+        // Test duplicate untracked reference conflict aborts without output
+        let dup_untracked = r#"(kicad_pcb (version 20241229) (generator "test")
+  (net 0 "")
+  (footprint "lib:PKG_OLD" (layer "F.Cu") (at 10 10) (property "Reference" "R3"))
+  (footprint "lib:PKG_OLD" (layer "F.Cu") (at 20 20) (property "Reference" "R3"))
+)
+"#;
+        let dup_out = sync_board(&ir, Some(dup_untracked), "dup.kicad_pcb", &resolver, false);
+        assert!(!dup_out.plan.ok());
+        assert!(dup_out.board_content.is_none());
+        assert!(dup_out.plan.errors.iter().any(|e| e.kind == "conflicting-mapping"));
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

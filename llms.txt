@@ -10,7 +10,7 @@
 - [Model Context Protocol (MCP) Integration & Setup](guides/mcp.md): How to register kinema as a Model Context Protocol (MCP) server for AI coding agents.
 - [Core Design Principles & Operating Guidelines](guides/principles.md): Ground truth commitments, verification sign-off, and review checkpoints.
 - [Language Syntax, Grammar & Essential Attributes](guides/syntax.md): The strict structural Verilog subset and essential attributes for components and nets.
-- [End-to-End PCB Design & Verification Workflow](guides/workflow.md): The 7-stage operational workflow from requirements to manufacturing sign-off.
+- [End-to-End PCB Design & Verification Workflow](guides/workflow.md): The 7-stage operational workflow from requirements and headless KiCad board sync to verification and manufacturing sign-off.
 
 ## Diagnostics & Rules
 - [Rule: board-missing](rules/board-missing.md): Required KiCad board file (.kicad_pcb) was not specified or not found.

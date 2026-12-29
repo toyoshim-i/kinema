@@ -17,10 +17,7 @@ When developing hardware with Kinema, the following principles govern circuit au
 ## 1. Ground Truth Commitment
 - All electrical connectivity originates in Verilog (`.v`).
 - Never manually reassign nets or rewire pads on the KiCad PCB layout.
-- Always fix connectivity issues in `.v`, then re-export netlist:
-  ```bash
-  kinema netlist -o board.net
-  ```
+- Always fix connectivity issues in `.v`, then synchronize the PCB headlessly with `kinema sync` (or re-export a KiCad netlist with `kinema netlist -o board.net`).
 
 ## 2. Definition of Done
 - A design or modification is complete **ONLY** when `kinema check --strict` exits with code 0 (zero lint errors, zero equivalence mismatch, zero DRC errors).

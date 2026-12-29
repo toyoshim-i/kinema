@@ -60,7 +60,8 @@ When registered as an MCP server, kinema provides:
    - `ir`: Flat netlist intermediate representation
    - `netlist`: KiCad `.net` netlist generation
    - `rules`: `.kicad_pro` and `.kicad_dru` rules generation
-   - `graph`: Netlistsvg-compatible JSON visualization
+   - `graph`: Schematic diagram JSON export (render to SVG with `netlistsvg`)
+   - `sync`: Headless KiCad `.kicad_pcb` board synchronization
    - `gen-leaf`: Scaffold component leaf modules
 
 2. **Documentation Tools & Resources**:

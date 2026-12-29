@@ -649,7 +649,7 @@ impl FootprintResolver {
         Self::auto_discover_with_options(start_dir, &FootprintResolverOptions::default())
     }
 
-    pub fn resolve(&self, fp_id: &str) -> Result<FootprintInfo, FootprintResolveError> {
+    pub fn resolve_mod_path(&self, fp_id: &str) -> Result<PathBuf, FootprintResolveError> {
         let parts: Vec<&str> = fp_id.split(':').collect();
         if parts.len() != 2 {
             return Err(FootprintResolveError::InvalidFormat(fp_id.to_string()));
@@ -688,9 +688,7 @@ impl FootprintResolver {
         if let Some(dir) = pretty_dir {
             let mod_path = dir.join(format!("{}.kicad_mod", mod_name));
             if mod_path.exists() {
-                let content = fs::read_to_string(&mod_path)
-                    .map_err(|e| FootprintResolveError::ParseError(e.to_string()))?;
-                parse_kicad_mod(&content).map_err(FootprintResolveError::ParseError)
+                Ok(mod_path)
             } else {
                 Err(FootprintResolveError::FootprintNotFound(fp_id.to_string()))
             }
@@ -699,6 +697,16 @@ impl FootprintResolver {
         } else {
             Err(FootprintResolveError::TableNotFound)
         }
+    }
+
+    pub fn resolve_mod_content(&self, fp_id: &str) -> Result<String, FootprintResolveError> {
+        let mod_path = self.resolve_mod_path(fp_id)?;
+        fs::read_to_string(&mod_path).map_err(|e| FootprintResolveError::ParseError(e.to_string()))
+    }
+
+    pub fn resolve(&self, fp_id: &str) -> Result<FootprintInfo, FootprintResolveError> {
+        let content = self.resolve_mod_content(fp_id)?;
+        parse_kicad_mod(&content).map_err(FootprintResolveError::ParseError)
     }
 }
 

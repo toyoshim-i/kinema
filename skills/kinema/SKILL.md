@@ -19,7 +19,7 @@ Run `kinema guide` to browse available documentation and topics.
 - **mcp**: How to register kinema as a Model Context Protocol (MCP) server for AI coding agents. (`kinema guide mcp`)
 - **principles**: Ground truth commitments, verification sign-off, and review checkpoints. (`kinema guide principles`)
 - **syntax**: The strict structural Verilog subset and essential attributes for components and nets. (`kinema guide syntax`)
-- **workflow**: The 7-stage operational workflow from requirements to manufacturing sign-off. (`kinema guide workflow`)
+- **workflow**: The 7-stage operational workflow from requirements and headless KiCad board sync to verification and manufacturing sign-off. (`kinema guide workflow`)
 
 ### Diagnostics & Rules
 - **board-missing**: Required KiCad board file (.kicad_pcb) was not specified or not found. (`kinema explain board-missing`)

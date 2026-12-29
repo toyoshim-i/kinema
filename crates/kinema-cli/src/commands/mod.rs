@@ -6,6 +6,7 @@ pub mod graph;
 pub mod ir;
 pub mod netlist;
 pub mod rules;
+pub mod sync;
 
 use serde_json::Value;
 use std::process::ExitCode;

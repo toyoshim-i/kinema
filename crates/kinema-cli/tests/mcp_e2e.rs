@@ -114,6 +114,7 @@ fn test_mcp_e2e_lifecycle_and_tools() {
     assert!(tool_names.contains(&"netlist"), "tools must contain 'netlist'");
     assert!(tool_names.contains(&"rules"), "tools must contain 'rules'");
     assert!(tool_names.contains(&"graph"), "tools must contain 'graph'");
+    assert!(tool_names.contains(&"sync"), "tools must contain 'sync'");
     assert!(tool_names.contains(&"gen-leaf"), "tools must contain 'gen-leaf'");
     assert!(tool_names.contains(&"doc_read"), "tools must contain 'doc_read'");
     assert!(tool_names.contains(&"doc_list"), "tools must contain 'doc_list'");
@@ -359,4 +360,26 @@ fn test_mcp_e2e_lifecycle_and_tools() {
     assert!(!gen_leaf_result["isError"].as_bool().unwrap_or(false), "gen-leaf tool must not be error: {:?}", gen_leaf_result);
     let gen_leaf_text = gen_leaf_result["content"][0]["text"].as_str().unwrap_or("");
     assert!(gen_leaf_text.contains("module ATmega328P"), "gen-leaf must output module definition: {}", gen_leaf_text);
+
+    // 13. tools/call sync with dry_run: true against matching board fixture
+    let sync_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 13,
+        "method": "tools/call",
+        "params": {
+            "name": "sync",
+            "arguments": {
+                "dry_run": true,
+                "board": "crates/kinema-equiv/tests/fixtures/timer_core_matching.kicad_pcb",
+                "files": ["examples/timer_core.v"]
+            }
+        }
+    });
+    client.send_request(&sync_req);
+    let sync_resp = client.read_response();
+    assert_eq!(sync_resp["id"], 13);
+    let sync_result = &sync_resp["result"];
+    assert!(!sync_result["isError"].as_bool().unwrap_or(false), "sync MCP tool must succeed: {:?}", sync_result);
+    assert_eq!(sync_result["structuredContent"]["dry_run"], true);
+    assert_eq!(sync_result["structuredContent"]["changed"], false);
 }
