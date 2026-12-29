@@ -1141,4 +1141,312 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
+
+
+    #[test]
+    fn test_issue24_kicad10_inline_named_sync_and_upgrade_roundtrip() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("kinema_kicad10_sync_unit_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(temp_dir.join("lib.pretty")).unwrap();
+        std::fs::write(
+            temp_dir.join("lib.pretty/TP_1mm.kicad_mod"),
+            r#"(footprint "TP_1mm"
+  (version 20241229)
+  (layer "F.Cu")
+  (property "Reference" "REF**" (at 0 -1.5 0) (layer "F.SilkS"))
+  (property "Value" "TP_1mm" (at 0 1.5 0) (layer "F.Fab"))
+  (property "Footprint" "" (at 0 0 0) (layer "F.Fab") (hide yes))
+  (pad "1" smd circle (at 0 0) (size 1 1) (layers "F.Cu" "F.Mask"))
+)
+"#,
+        )
+        .unwrap();
+
+        let resolver = FootprintResolver::new(None, vec![temp_dir.clone()]);
+
+        // Authentic KiCad 10 (version 20260206) board:
+        // - NO top-level (net ...) declarations
+        // - NO (property "Footprint" ...) on footprints
+        // - (uuid ...) + (path "/...") on footprints
+        // - Inline (net "NAME") on pads and segments
+        let kicad10_pcb = r#"(kicad_pcb
+	(version 20260206)
+	(generator "pcbnew")
+	(generator_version "10.0")
+	(general
+		(thickness 1.6)
+		(legacy_teardrops no)
+	)
+	(paper "A4")
+	(layers
+		(0 "F.Cu" signal)
+		(2 "B.Cu" signal)
+		(5 "F.SilkS" user "F.Silkscreen")
+		(1 "F.Mask" user)
+		(25 "Edge.Cuts" user)
+		(35 "F.Fab" user)
+	)
+	(setup
+		(pad_to_mask_clearance 0)
+	)
+	(footprint "lib:MCU_QFN"
+		(layer "F.Cu")
+		(uuid "aaaa1111-1111-4111-8111-111111111111")
+		(at 50 50 0)
+		(property "Reference" "U1" (at 0 -3 0) (layer "F.SilkS"))
+		(property "Value" "RP2350B" (at 0 3 0) (layer "F.Fab"))
+		(path "/aaaa1111-1111-4111-8111-111111111111")
+		(pad "1" smd rect (at -1 0) (size 0.5 0.5) (layers "F.Cu" "F.Mask") (net "VCC"))
+		(pad "2" smd rect (at 1 0) (size 0.5 0.5) (layers "F.Cu" "F.Mask") (net "MCU.GPIO31"))
+		(pad "3" smd rect (at 2 0) (size 0.5 0.5) (layers "F.Cu" "F.Mask"))
+	)
+	(footprint "lib:TP_1mm"
+		(layer "F.Cu")
+		(uuid "bbbb2222-2222-4222-8222-222222222222")
+		(at 60 50 0)
+		(property "Reference" "TP1" (at 0 -2 0) (layer "F.SilkS"))
+		(property "Value" "TP" (at 0 2 0) (layer "F.Fab"))
+		(path "/bbbb2222-2222-4222-8222-222222222222")
+		(pad "1" smd circle (at 0 0) (size 1 1) (layers "F.Cu" "F.Mask") (net "MCU.GPIO31"))
+	)
+	(segment (start 51 50) (end 60 50) (width 0.2) (layer "F.Cu") (net "MCU.GPIO31"))
+)
+"#;
+
+        let u1_comp = FlatComponent {
+            path: "MCU.U1".into(),
+            module_name: "RP2350B".into(),
+            identity_key: "u1".into(),
+            uuid: "aaaa1111-1111-4111-8111-111111111111".into(),
+            refdes: "U1".into(),
+            prefix: "U".into(),
+            footprint: "lib:MCU_QFN".into(),
+            mpn: None,
+            value: Some("RP2350B".into()),
+            dnp: false,
+            properties: Default::default(),
+            pads: vec![
+                ComponentPad {
+                    component_path: "MCU.U1".into(),
+                    component_ref: "U1".into(),
+                    pad_number: "1".into(),
+                    port_name: "VCC".into(),
+                    etype: "power_in".into(),
+                    decouple_required: false,
+                },
+                ComponentPad {
+                    component_path: "MCU.U1".into(),
+                    component_ref: "U1".into(),
+                    pad_number: "2".into(),
+                    port_name: "GPIO31".into(),
+                    etype: "bidirectional".into(),
+                    decouple_required: false,
+                },
+                ComponentPad {
+                    component_path: "MCU.U1".into(),
+                    component_ref: "U1".into(),
+                    pad_number: "3".into(),
+                    port_name: "GPIO32".into(),
+                    etype: "bidirectional".into(),
+                    decouple_required: false,
+                },
+            ],
+        };
+        let tp1_comp = FlatComponent {
+            path: "MCU.TP1".into(),
+            module_name: "TP".into(),
+            identity_key: "tp1".into(),
+            uuid: "bbbb2222-2222-4222-8222-222222222222".into(),
+            refdes: "TP1".into(),
+            prefix: "TP".into(),
+            footprint: "lib:TP_1mm".into(),
+            mpn: None,
+            value: Some("TP".into()),
+            dnp: false,
+            properties: Default::default(),
+            pads: vec![ComponentPad {
+                component_path: "MCU.TP1".into(),
+                component_ref: "TP1".into(),
+                pad_number: "1".into(),
+                port_name: "P".into(),
+                etype: "passive".into(),
+                decouple_required: false,
+            }],
+        };
+
+        let matching_ir = FlatNetlistIR {
+            top_module: "top".into(),
+            components: vec![u1_comp.clone(), tp1_comp.clone()],
+            nets: vec![
+                FlatNet {
+                    name: "VCC".into(),
+                    pads: vec![u1_comp.pads[0].clone()],
+                    width: None,
+                    current: None,
+                    netclass: None,
+                    diffpair: None,
+                },
+                FlatNet {
+                    name: "MCU.GPIO31".into(),
+                    pads: vec![u1_comp.pads[1].clone(), tp1_comp.pads[0].clone()],
+                    width: None,
+                    current: None,
+                    netclass: None,
+                    diffpair: None,
+                },
+            ],
+            nearby_groups: vec![],
+            join_nodes: vec![],
+            diffpairs: vec![],
+        };
+
+        // 1. Up-to-date KiCad 10 board must be a complete no-op (no net diff, no Footprint property churn)
+        let noop = sync_board(&matching_ir, Some(kicad10_pcb), "board.kicad_pcb", &resolver, true);
+        assert!(noop.plan.ok(), "errors: {:?}", noop.plan.errors);
+        assert!(!noop.plan.changed, "up-to-date KiCad 10 board must report changed=false: {:?}", noop.plan);
+        assert!(noop.plan.nets_added.is_empty(), "nets_added must be empty: {:?}", noop.plan.nets_added);
+        assert!(noop.plan.nets_removed.is_empty(), "nets_removed must be empty: {:?}", noop.plan.nets_removed);
+        assert!(noop.plan.updated.is_empty(), "updated must be empty (no Footprint churn): {:?}", noop.plan.updated);
+
+        // 2. Removing TP1 & net MCU.GPIO31 must detect nets_removed & net-removed stale copper without emitting top-level (net ...)
+        let removed_ir = FlatNetlistIR {
+            top_module: "top".into(),
+            components: vec![u1_comp.clone()],
+            nets: vec![FlatNet {
+                name: "VCC".into(),
+                pads: vec![u1_comp.pads[0].clone()],
+                width: None,
+                current: None,
+                netclass: None,
+                diffpair: None,
+            }],
+            nearby_groups: vec![],
+            join_nodes: vec![],
+            diffpairs: vec![],
+        };
+        let rem = sync_board(&removed_ir, Some(kicad10_pcb), "board.kicad_pcb", &resolver, false);
+        assert!(rem.plan.ok(), "errors: {:?}", rem.plan.errors);
+        assert_eq!(rem.plan.removed.len(), 1);
+        assert_eq!(rem.plan.nets_removed, vec!["MCU.GPIO31".to_string()]);
+        assert!(
+            rem.plan.stale_connections.iter().any(|s| s.reason == "net-removed" && s.net == "MCU.GPIO31"),
+            "must surface net-removed stale copper on KiCad 10 board: {:?}",
+            rem.plan.stale_connections
+        );
+        let rem_text = rem.board_content.as_deref().unwrap();
+        let rem_sexpr = sexpr::parse_sexpr(rem_text).unwrap();
+        assert!(
+            rem_sexpr.find_children("net").is_empty(),
+            "must NOT inject top-level (net ...) declarations on KiCad 10 board:\n{}",
+            rem_text
+        );
+        assert!(
+            !rem_text.contains("(property \"Footprint\""),
+            "must NOT inject (property \"Footprint\" ...) on KiCad 10 board:\n{}",
+            rem_text
+        );
+        assert!(
+            rem_text.contains("(net \"VCC\")"),
+            "pads must keep inline named (net \"VCC\") format:\n{}",
+            rem_text
+        );
+
+        // 3. Adding a new component + simulated `kicad-cli pcb upgrade --force` stripping (property "Footprint" ...)
+        let tp2_comp = FlatComponent {
+            path: "MCU.TP2".into(),
+            module_name: "TP".into(),
+            identity_key: "tp2".into(),
+            uuid: "cccc3333-3333-4333-8333-333333333333".into(),
+            refdes: "TP2".into(),
+            prefix: "TP".into(),
+            footprint: "lib:TP_1mm".into(),
+            mpn: None,
+            value: Some("TP".into()),
+            dnp: false,
+            properties: Default::default(),
+            pads: vec![ComponentPad {
+                component_path: "MCU.TP2".into(),
+                component_ref: "TP2".into(),
+                pad_number: "1".into(),
+                port_name: "P".into(),
+                etype: "passive".into(),
+                decouple_required: false,
+            }],
+        };
+        let added_ir = FlatNetlistIR {
+            top_module: "top".into(),
+            components: vec![u1_comp.clone(), tp2_comp.clone()],
+            nets: vec![
+                FlatNet {
+                    name: "VCC".into(),
+                    pads: vec![u1_comp.pads[0].clone()],
+                    width: None,
+                    current: None,
+                    netclass: None,
+                    diffpair: None,
+                },
+                FlatNet {
+                    name: "MCU.GPIO32".into(),
+                    pads: vec![u1_comp.pads[2].clone(), tp2_comp.pads[0].clone()],
+                    width: None,
+                    current: None,
+                    netclass: None,
+                    diffpair: None,
+                },
+            ],
+            nearby_groups: vec![],
+            join_nodes: vec![],
+            diffpairs: vec![],
+        };
+        let add_out = sync_board(&added_ir, Some(rem_text), "board.kicad_pcb", &resolver, false);
+        assert!(add_out.plan.ok());
+        assert_eq!(add_out.plan.added.len(), 1);
+        let add_text = add_out.board_content.as_deref().unwrap();
+        assert!(add_text.contains("(path \"/cccc3333-3333-4333-8333-333333333333\")"));
+        assert!(add_text.contains("(net \"MCU.GPIO32\")"));
+
+        // Simulate `kicad-cli pcb upgrade --force`: strip any (property "Footprint" ...) and top-level (net ...)
+        let mut upgraded = sexpr::parse_sexpr(add_text).unwrap();
+        upgraded.remove_children("net");
+        if let Some(children) = upgraded.as_list_mut() {
+            for child in children.iter_mut().skip(1) {
+                if child.tag() == Some("footprint") {
+                    if let Some(fp_items) = child.as_list_mut() {
+                        let mut i = 0;
+                        fp_items.retain(|n| {
+                            let keep = i == 0
+                                || !n.as_list().is_some_and(|sub| {
+                                    sub.first().and_then(|s| s.as_str()) == Some("property")
+                                        && sub.get(1).and_then(|s| s.as_str()) == Some("Footprint")
+                                });
+                            i += 1;
+                            keep
+                        });
+                    }
+                }
+            }
+            // Also drop the stale MCU.GPIO31 segment to test clean post-upgrade idempotency
+            let mut i = 0;
+            children.retain(|n| {
+                let keep = i == 0 || n.tag() != Some("segment");
+                i += 1;
+                keep
+            });
+        }
+        let upgraded_text = sexpr::format_sexpr(&upgraded);
+
+        let roundtrip = sync_board(&added_ir, Some(&upgraded_text), "board.kicad_pcb", &resolver, true);
+        assert!(roundtrip.plan.ok());
+        assert!(
+            !roundtrip.plan.changed,
+            "sync -> upgrade -> sync --dry-run must report zero changes: {:?}",
+            roundtrip.plan
+        );
+        assert!(roundtrip.plan.updated.is_empty());
+        assert!(roundtrip.plan.nets_added.is_empty());
+        assert!(roundtrip.plan.nets_removed.is_empty());
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
 }

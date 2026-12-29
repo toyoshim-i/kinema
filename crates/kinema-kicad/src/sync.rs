@@ -11,8 +11,15 @@ const PAD_TOUCH_TOLERANCE_MM: f64 = 0.5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NetStyle {
-    Numbered, // (net 1 "VCC")
-    Named,    // (net "VCC") - KiCad 10 style
+    Numbered,       // Top-level (net 1 "VCC") + pad (net 1 "VCC")
+    NamedWithTable, // Top-level (net "VCC") + pad (net "VCC")
+    InlineNamed,    // KiCad 10: no top-level (net ...) table; inline (net "VCC") on pads & copper
+}
+
+impl NetStyle {
+    fn is_named(self) -> bool {
+        matches!(self, Self::NamedWithTable | Self::InlineNamed)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -159,19 +166,60 @@ fn new_board_skeleton() -> SExpr {
     ])
 }
 
+fn read_board_version(board: &SExpr) -> u32 {
+    board
+        .find_child("version")
+        .and_then(|v| v.as_list())
+        .and_then(|items| items.get(1))
+        .and_then(|a| a.as_str())
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0)
+}
+
+fn read_inline_net_name(node: &SExpr) -> Option<String> {
+    if let Some(net_node) = node.find_child("net") {
+        if let Some(items) = net_node.as_list() {
+            if items.len() == 2 {
+                match &items[1] {
+                    SExpr::Str(raw) if !raw.is_empty() => return Some(raw.clone()),
+                    SExpr::Atom(raw) if !raw.is_empty() && raw.parse::<usize>().is_err() => {
+                        return Some(raw.clone());
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    if node.tag() == Some("zone") {
+        if let Some(nn) = node
+            .find_child("net_name")
+            .and_then(|n| n.as_list())
+            .and_then(|v| v.get(1))
+            .and_then(|v| v.as_str())
+        {
+            if !nn.is_empty() {
+                return Some(nn.to_string());
+            }
+        }
+    }
+    None
+}
+
 fn read_board_nets(board: &SExpr) -> (NetStyle, HashMap<usize, String>, HashMap<String, usize>) {
     let mut code_to_name: HashMap<usize, String> = HashMap::new();
     let mut name_to_code: HashMap<String, usize> = HashMap::new();
-    let mut saw_named_only = false;
+    let mut saw_named_top = false;
     let mut saw_numbered_nonzero = false;
+    let mut has_top_level_net_decl = false;
 
     for child in board.find_children("net") {
         let Some(items) = child.as_list() else {
             continue;
         };
+        has_top_level_net_decl = true;
         if items.len() == 2 {
             if let Some(name) = items[1].as_str() {
-                saw_named_only = true;
+                saw_named_top = true;
                 let code = code_to_name.len() + 1;
                 code_to_name.insert(code, name.to_string());
                 if !name.is_empty() {
@@ -193,11 +241,52 @@ fn read_board_nets(board: &SExpr) -> (NetStyle, HashMap<usize, String>, HashMap<
         }
     }
 
-    let style = if saw_named_only && !saw_numbered_nonzero {
-        NetStyle::Named
+    // Scan inline named nets on pads and copper items (KiCad 10 omits top-level (net ...) tables)
+    let mut inline_net_names: BTreeSet<String> = BTreeSet::new();
+    if let Some(children) = board.as_list() {
+        for child in children.iter().skip(1) {
+            match child.tag() {
+                Some("footprint" | "module") => {
+                    for pad in child.find_children("pad") {
+                        if let Some(name) = read_inline_net_name(pad) {
+                            inline_net_names.insert(name);
+                        }
+                    }
+                }
+                Some("segment" | "arc" | "via" | "zone") => {
+                    if let Some(name) = read_inline_net_name(child) {
+                        inline_net_names.insert(name);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let board_version = read_board_version(board);
+    let style = if has_top_level_net_decl {
+        if saw_named_top && !saw_numbered_nonzero {
+            NetStyle::NamedWithTable
+        } else {
+            NetStyle::Numbered
+        }
+    } else if board_version >= 20250101 || !inline_net_names.is_empty() {
+        NetStyle::InlineNamed
     } else {
         NetStyle::Numbered
     };
+
+    if style == NetStyle::InlineNamed {
+        let mut next_code = 1usize;
+        for name in inline_net_names {
+            if let std::collections::hash_map::Entry::Vacant(e) = name_to_code.entry(name) {
+                code_to_name.insert(next_code, e.key().clone());
+                e.insert(next_code);
+                next_code += 1;
+            }
+        }
+    }
+
     (style, code_to_name, name_to_code)
 }
 
@@ -231,12 +320,17 @@ fn read_net_from_node(node: &SExpr, code_to_name: &HashMap<usize, String>) -> (u
         return (0, String::new());
     };
     if items.len() == 2 {
-        let first = items[1].as_str().unwrap_or("");
-        if let Ok(code) = first.parse::<usize>() {
-            let name = code_to_name.get(&code).cloned().unwrap_or_default();
-            (code, name)
-        } else {
-            (0, first.to_string())
+        match &items[1] {
+            SExpr::Str(name) => (0, name.clone()),
+            SExpr::Atom(first) => {
+                if let Ok(code) = first.parse::<usize>() {
+                    let name = code_to_name.get(&code).cloned().unwrap_or_default();
+                    (code, name)
+                } else {
+                    (0, first.clone())
+                }
+            }
+            SExpr::List(_) => (0, String::new()),
         }
     } else if items.len() >= 3 {
         let code = items[1]
@@ -576,6 +670,7 @@ fn apply_rotation_to_children(fp: &mut SExpr, delta_deg: f64) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn instantiate_footprint_from_mod(
     mod_sexpr: &SExpr,
     fp_id: &str,
@@ -584,6 +679,7 @@ fn instantiate_footprint_from_mod(
     y: f64,
     rot: f64,
     target_layer: &str,
+    use_kicad10_uuid: bool,
 ) -> Result<SExpr, String> {
     let Some(src_items) = mod_sexpr.as_list() else {
         return Err(format!("Footprint '{}' is not an S-expression list", fp_id));
@@ -624,7 +720,11 @@ fn instantiate_footprint_from_mod(
         SExpr::atom("layer"),
         SExpr::str(src_layer.clone()),
     ]));
-    out.push(SExpr::list(vec![SExpr::atom("tstamp"), SExpr::str(uuid)]));
+    if use_kicad10_uuid {
+        out.push(SExpr::list(vec![SExpr::atom("uuid"), SExpr::str(uuid)]));
+    } else {
+        out.push(SExpr::list(vec![SExpr::atom("tstamp"), SExpr::str(uuid)]));
+    }
 
     let mut at_vec = vec![SExpr::atom("at"), SExpr::atom(fmt_num(x)), SExpr::atom(fmt_num(y))];
     if rot.rem_euclid(360.0).abs() > 1e-6 {
@@ -745,6 +845,33 @@ fn set_text_field(fp: &mut SExpr, key: &str, value: &str, layer: &str) -> Option
     Some(format!("{}: <none> -> '{}'", key, value))
 }
 
+fn update_existing_property(fp: &mut SExpr, key: &str, value: &str) -> Option<String> {
+    let items = fp.as_list_mut()?;
+    for child in items.iter_mut().skip(1) {
+        if let Some(sub) = child.as_list_mut() {
+            if sub.first().and_then(|s| s.as_str()) == Some("property")
+                && sub.get(1).and_then(|s| s.as_str()) == Some(key)
+            {
+                let old = sub
+                    .get(2)
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                if old != value {
+                    if sub.len() > 2 {
+                        sub[2] = SExpr::str(value);
+                    } else {
+                        sub.push(SExpr::str(value));
+                    }
+                    return Some(format!("{}: '{}' -> '{}'", key, old, value));
+                }
+                return None;
+            }
+        }
+    }
+    None
+}
+
 fn remove_property(fp: &mut SExpr, key: &str) -> bool {
     let Some(items) = fp.as_list_mut() else {
         return false;
@@ -794,10 +921,20 @@ fn sync_footprint_metadata_and_pads(
             ]);
         } else if let Some(items) = fp.as_list_mut() {
             let insert_at = items.len().min(3);
-            items.insert(
-                insert_at,
-                SExpr::list(vec![SExpr::atom("tstamp"), SExpr::str(&comp.uuid)]),
-            );
+            if net_style == NetStyle::InlineNamed {
+                items.insert(
+                    insert_at,
+                    SExpr::list(vec![
+                        SExpr::atom("path"),
+                        SExpr::str(format!("/{}", comp.uuid)),
+                    ]),
+                );
+            } else {
+                items.insert(
+                    insert_at,
+                    SExpr::list(vec![SExpr::atom("tstamp"), SExpr::str(&comp.uuid)]),
+                );
+            }
         }
         changes.push(format!("uuid: '{}' -> '{}'", cur_uuid_key, comp.uuid));
     }
@@ -817,8 +954,8 @@ fn sync_footprint_metadata_and_pads(
         changes.push(chg);
     }
 
-    // Footprint property (keep in sync if already present or newly created)
-    if let Some(chg) = set_text_field(fp, "Footprint", &comp.footprint, &fp_layer) {
+    // Footprint property: only update if already present (KiCad 10 omits it after upgrade)
+    if let Some(chg) = update_existing_property(fp, "Footprint", &comp.footprint) {
         changes.push(chg);
     }
 
@@ -917,21 +1054,21 @@ fn sync_footprint_metadata_and_pads(
             match target_net {
                 Some(new_net) => {
                     let target_code = net_name_to_code.get(new_net).copied().unwrap_or(0);
-                    let needs_update = match net_style {
-                        NetStyle::Named => old_net != new_net,
-                        NetStyle::Numbered => old_net != new_net || old_code != target_code,
+                    let needs_update = if net_style.is_named() {
+                        old_net != new_net
+                    } else {
+                        old_net != new_net || old_code != target_code
                     };
                     if needs_update {
                         child.remove_children("net");
-                        let new_net_expr = match net_style {
-                            NetStyle::Named => {
-                                SExpr::list(vec![SExpr::atom("net"), SExpr::str(new_net)])
-                            }
-                            NetStyle::Numbered => SExpr::list(vec![
+                        let new_net_expr = if net_style.is_named() {
+                            SExpr::list(vec![SExpr::atom("net"), SExpr::str(new_net)])
+                        } else {
+                            SExpr::list(vec![
                                 SExpr::atom("net"),
                                 SExpr::atom(target_code.to_string()),
                                 SExpr::str(new_net),
-                            ]),
+                            ])
                         };
                         if let Some(pad_items) = child.as_list_mut() {
                             pad_items.push(new_net_expr);
@@ -1263,11 +1400,11 @@ pub fn sync_board(
         }
     }
 
-    // 5. Update net declarations on the board only if nets were added/removed (or board created)
-    let nets_changed = created_board || !nets_added.is_empty() || !nets_removed.is_empty();
-    if nets_changed {
-        // Keep any removed net code that still has copper so the board remains valid KiCad syntax?
-        // Actually drop unused removed nets; keep standard (net 0 "") plus all active IR nets sorted by code/name.
+    // 5. Update top-level net declarations on boards that maintain a top-level net table
+    //    (KiCad 10 InlineNamed boards store nets strictly inline on pads/copper).
+    let net_table_changed = net_style != NetStyle::InlineNamed
+        && (created_board || !nets_added.is_empty() || !nets_removed.is_empty());
+    if net_table_changed {
         let mut net_nodes: Vec<SExpr> = Vec::new();
         net_nodes.push(SExpr::list(vec![
             SExpr::atom("net"),
@@ -1275,7 +1412,7 @@ pub fn sync_board(
             SExpr::str(""),
         ]));
         match net_style {
-            NetStyle::Named => {
+            NetStyle::NamedWithTable => {
                 for name in &ir_net_names {
                     net_nodes.push(SExpr::list(vec![SExpr::atom("net"), SExpr::str(name)]));
                 }
@@ -1294,6 +1431,7 @@ pub fn sync_board(
                     ]));
                 }
             }
+            NetStyle::InlineNamed => {}
         }
 
         if let Some(children) = board.as_list_mut() {
@@ -1414,6 +1552,7 @@ pub fn sync_board(
                         info.y,
                         info.rot,
                         &info.layer,
+                        net_style == NetStyle::InlineNamed,
                     ) {
                         Ok(f) => f,
                         Err(e) => {
@@ -1487,6 +1626,7 @@ pub fn sync_board(
                     sy,
                     0.0,
                     "F.Cu",
+                    net_style == NetStyle::InlineNamed,
                 ) {
                     Ok(f) => f,
                     Err(e) => {
@@ -1695,7 +1835,7 @@ pub fn sync_board(
         || !replaced.is_empty()
         || !updated.is_empty()
         || !removed.is_empty()
-        || nets_changed;
+        || net_table_changed;
 
     let board_content = if changed {
         Some(format_sexpr(&board))
@@ -1739,6 +1879,15 @@ pub fn format_sync_plan_text(plan: &SyncPlan) -> String {
 
     if !plan.changed {
         out.push_str("  No changes required; board is already up to date.\n");
+        if !plan.stale_connections.is_empty() {
+            out.push_str(&format!(
+                "  Stale connections requiring review ({}):\n",
+                plan.stale_connections.len()
+            ));
+            for s in &plan.stale_connections {
+                out.push_str(&format!("    ! {}\n", s.message));
+            }
+        }
         return out;
     }
 

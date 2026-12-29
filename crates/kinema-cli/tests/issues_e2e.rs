@@ -1327,3 +1327,242 @@ max = "10mm"
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// Issue #24: KiCad 10 (version 20260206) board sync without top-level (net ...) table
+/// and without (property "Footprint" ...) churn, including removed-net stale copper detection
+/// and simulated `kicad-cli pcb upgrade --force` round-trip idempotency.
+#[test]
+fn test_issue24_kicad10_sync_cli_e2e() {
+    let dir = make_temp_dir("issue24_kicad10_sync");
+    fs::create_dir_all(dir.join("src")).unwrap();
+    fs::create_dir_all(dir.join("footprints/proj.pretty")).unwrap();
+
+    fs::write(
+        dir.join("kinema.toml"),
+        r#"[project]
+name = "kicad10_sync_demo"
+sources = ["src/*.v"]
+libraries = []
+board = "board.kicad_pcb"
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        dir.join("fp-lib-table"),
+        r#"(fp_lib_table
+  (version 7)
+  (lib (name "proj")(type "KiCad")(uri "${KIPRJMOD}/footprints/proj.pretty")(options "")(descr ""))
+)
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        dir.join("footprints/proj.pretty/TP_1mm.kicad_mod"),
+        r#"(footprint "TP_1mm"
+  (version 20241229)
+  (layer "F.Cu")
+  (property "Reference" "REF**" (at 0 -1.5 0) (layer "F.SilkS"))
+  (property "Value" "TP" (at 0 1.5 0) (layer "F.Fab"))
+  (property "Footprint" "" (at 0 0 0) (layer "F.Fab") (hide yes))
+  (pad "1" smd circle (at 0 0) (size 1 1) (layers "F.Cu" "F.Mask"))
+)
+"#,
+    )
+    .unwrap();
+
+    let v1 = r#"(* footprint = "proj:MCU_QFN", prefix = "U" *)
+module MCU_IC (
+    (* pad = "1", etype = "power_in" *) inout VCC,
+    (* pad = "2", etype = "bidirectional" *) inout GPIO31,
+    (* pad = "3", etype = "bidirectional" *) inout GPIO32
+);
+endmodule
+
+(* footprint = "proj:TP_1mm", prefix = "TP" *)
+module TP (
+    (* pad = "1", etype = "passive" *) inout P
+);
+endmodule
+
+module mcu_sub (
+    (* etype = "power_in" *) inout VCC
+);
+    wire GPIO31;
+
+    (* id = "u_mcu" *)
+    MCU_IC U1 (
+        .VCC(VCC),
+        .GPIO31(GPIO31),
+        .GPIO32()
+    );
+
+    (* id = "tp_gpio31" *)
+    TP TP1 (
+        .P(GPIO31)
+    );
+endmodule
+
+module top ();
+    wire VCC;
+
+    mcu_sub MCU (
+        .VCC(VCC)
+    );
+endmodule
+"#;
+    fs::write(dir.join("src/top.v"), v1).unwrap();
+
+    let ir_out = kinema_in(&dir).args(["ir", "--json"]).output().unwrap();
+    let ir: serde_json::Value =
+        serde_json::from_str(&String::from_utf8_lossy(&ir_out.stdout)).unwrap();
+    let uid = |r: &str| -> String {
+        ir["components"].as_array().unwrap().iter().find(|c| c["refdes"] == r).unwrap()["uuid"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let u1_u = uid("U1");
+    let tp1_u = uid("TP1");
+
+    // Authentic KiCad 10 (version 20260206) board: no top-level (net ...), no (property "Footprint" ...)
+    let board_v1 = format!(
+        r#"(kicad_pcb
+	(version 20260206)
+	(generator "pcbnew")
+	(generator_version "10.0")
+	(general
+		(thickness 1.6)
+		(legacy_teardrops no)
+	)
+	(paper "A4")
+	(layers
+		(0 "F.Cu" signal)
+		(2 "B.Cu" signal)
+		(5 "F.SilkS" user "F.Silkscreen")
+		(1 "F.Mask" user)
+		(25 "Edge.Cuts" user)
+		(35 "F.Fab" user)
+	)
+	(setup
+		(pad_to_mask_clearance 0)
+	)
+	(footprint "proj:MCU_QFN"
+		(layer "F.Cu")
+		(uuid "{u1_u}")
+		(at 50 50 0)
+		(property "Reference" "U1" (at 0 -3 0) (layer "F.SilkS") (effects (font (size 1 1) (thickness 0.15))))
+		(property "Value" "MCU_IC" (at 0 3 0) (layer "F.Fab") (effects (font (size 1 1) (thickness 0.15))))
+		(path "/{u1_u}")
+		(pad "1" smd rect (at -1 0) (size 0.5 0.5) (layers "F.Cu" "F.Mask") (net "VCC"))
+		(pad "2" smd rect (at 1 0) (size 0.5 0.5) (layers "F.Cu" "F.Mask") (net "MCU.GPIO31"))
+		(pad "3" smd rect (at 2 0) (size 0.5 0.5) (layers "F.Cu" "F.Mask"))
+	)
+	(footprint "proj:TP_1mm"
+		(layer "F.Cu")
+		(uuid "{tp1_u}")
+		(at 60 50 0)
+		(property "Reference" "TP1" (at 0 -2 0) (layer "F.SilkS") (effects (font (size 1 1) (thickness 0.15))))
+		(property "Value" "TP" (at 0 2 0) (layer "F.Fab") (effects (font (size 1 1) (thickness 0.15))))
+		(path "/{tp1_u}")
+		(pad "1" smd circle (at 0 0) (size 1 1) (layers "F.Cu" "F.Mask") (net "MCU.GPIO31"))
+	)
+	(segment (start 51 50) (end 60 50) (width 0.2) (layer "F.Cu") (net "MCU.GPIO31"))
+)
+"#
+    );
+    fs::write(dir.join("board.kicad_pcb"), &board_v1).unwrap();
+
+    // 1. Up-to-date KiCad 10 board: dry-run reports zero changes
+    let dry1 = kinema_in(&dir).args(["sync", "--dry-run", "--json"]).output().unwrap();
+    assert!(dry1.status.success(), "dry-run failed: {}", String::from_utf8_lossy(&dry1.stdout));
+    let dry1_json: serde_json::Value =
+        serde_json::from_str(&String::from_utf8_lossy(&dry1.stdout)).unwrap();
+    assert_eq!(dry1_json["changed"], false, "must be no-op: {:?}", dry1_json);
+    assert!(dry1_json["nets_added"].as_array().unwrap().is_empty());
+    assert!(dry1_json["nets_removed"].as_array().unwrap().is_empty());
+    assert!(dry1_json["updated"].as_array().unwrap().is_empty());
+
+    // 2. Remove TP1 and MCU.GPIO31 while routed segment on MCU.GPIO31 remains
+    let v2 = r#"(* footprint = "proj:MCU_QFN", prefix = "U" *)
+module MCU_IC (
+    (* pad = "1", etype = "power_in" *) inout VCC,
+    (* pad = "2", etype = "bidirectional" *) inout GPIO31,
+    (* pad = "3", etype = "bidirectional" *) inout GPIO32
+);
+endmodule
+
+(* footprint = "proj:TP_1mm", prefix = "TP" *)
+module TP (
+    (* pad = "1", etype = "passive" *) inout P
+);
+endmodule
+
+module mcu_sub (
+    (* etype = "power_in" *) inout VCC
+);
+    (* id = "u_mcu" *)
+    MCU_IC U1 (
+        .VCC(VCC),
+        .GPIO31(),
+        .GPIO32()
+    );
+endmodule
+
+module top ();
+    wire VCC;
+
+    mcu_sub MCU (
+        .VCC(VCC)
+    );
+endmodule
+"#;
+    fs::write(dir.join("src/top.v"), v2).unwrap();
+
+    let sync2 = kinema_in(&dir).args(["sync", "--json"]).output().unwrap();
+    assert!(sync2.status.success(), "v2 sync failed: {}", String::from_utf8_lossy(&sync2.stdout));
+    let sync2_json: serde_json::Value =
+        serde_json::from_str(&String::from_utf8_lossy(&sync2.stdout)).unwrap();
+    assert_eq!(sync2_json["nets_removed"], serde_json::json!(["MCU.GPIO31"]));
+    assert!(
+        sync2_json["stale_connections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["reason"] == "net-removed" && s["net"] == "MCU.GPIO31"),
+        "expected net-removed stale connection for MCU.GPIO31: {:?}",
+        sync2_json
+    );
+
+    let board_after_v2 = fs::read_to_string(dir.join("board.kicad_pcb")).unwrap();
+    assert!(
+        !board_after_v2.contains("(net 0"),
+        "KiCad 10 board must not have top-level (net 0 ...) injected:\n{}",
+        board_after_v2
+    );
+    assert!(
+        !board_after_v2.contains("(property \"Footprint\""),
+        "KiCad 10 board must not have (property \"Footprint\" ...) inserted:\n{}",
+        board_after_v2
+    );
+    assert!(board_after_v2.contains("(net \"VCC\")"));
+
+    let eq2 = kinema_in(&dir)
+        .args(["check", "--stage", "equiv", "--json"])
+        .output()
+        .unwrap();
+    assert!(eq2.status.success(), "equiv must pass after KiCad 10 sync: {}", String::from_utf8_lossy(&eq2.stdout));
+
+    // Follow-up dry-run plain text still warns about remaining stale copper on MCU.GPIO31
+    let follow_txt = kinema_in(&dir).args(["sync", "--dry-run"]).output().unwrap();
+    assert!(follow_txt.status.success());
+    let follow_stdout = String::from_utf8_lossy(&follow_txt.stdout);
+    assert!(
+        follow_stdout.contains("Stale connections requiring review") && follow_stdout.contains("MCU.GPIO31"),
+        "stale connections must still be shown when changed=false:\n{}",
+        follow_stdout
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
